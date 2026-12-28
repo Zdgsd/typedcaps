@@ -18,6 +18,10 @@
 //! assert_eq!(typedcaps::fast::fnv1a(b"", 0xcbf29ce484222325), 0xcbf29ce484222325);
 //! ```
 
+#[path = "fast_regex.rs"]
+pub mod regex;
+pub use regex::{Regex, RegexError};
+
 /// Index of first occurrence of `needle` byte at/after `from`.
 /// AVX2 (runtime-detected, x86_64) with SWAR fallback elsewhere.
 #[inline]

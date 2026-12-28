@@ -28,7 +28,7 @@ source; Blood 0.0.25.
 | count byte / lines | memchr iter, wc, grep -c, tokei, scc, cloc | count_byte 3.1-3.7 | **memchr iter 1.3-1.7** | LOSS in-memory; WIN vs tokei (r1: 98 vs 1129, diff job) |
 | multi-pattern count | aho-corasick, regex alt | **22.5-25.4** | aho 41-87, regex 34-90 | **WIN** (new count_substrings) |
 | prefix+digits (`status=\d+`) | regex, fancy-regex | **16.6-18.2** | regex 32-34 | **WIN** (new count_prefix_digits) |
-| general regex | regex, fancy-regex | — | regex | **GAP: no regex engine** |
+| general regex (10MB log count, round 6) | regex, fancy-regex | fast::Regex Pike VM: literal 0.63, class-run `[A-Z]{4,}` 13-103, no-match lit 0.18, compile 1.6-4.5us | regex: literal 0.62, class-run 88-295, no-match 0.32, compile 312-714us; but status=\d+ 11 vs ours 88-287, date 10-28 vs 40-228, alt 1.7 vs 10-96, `.*ERROR.*` 94-185 vs 1484-1798 | **WIN compile/class-run/no-match; LOSS general scan (regex DFA+SIMD prefilter)**; fancy-regex untested |
 | walk count+size 10k | fd, find, ls, ignore, walkdir, jwalk | **par 8.7-17.7, seq 22-23.5** | ignore par 17.7-21.0, walkdir 31-35, fd 87 (r1, prints paths), find CLI 10.4 (count only, no size) | **WIN** vs crates; find count-only not like-for-like |
 | cat/stream 50MB | bat, cat, std io::copy | 283.9 (r1) | bat 8611 (r1), cat CLI 9.0 to /dev/null (sendfile) | WIN vs bat; **LOSS vs cat/sendfile** |
 | JSON serialize item | serde_json, simd-json, json crate | **5.5** | serde_json reuse 6.1-11.8 | **WIN** (specialized writer) |
@@ -84,7 +84,7 @@ source. ag/ack are grep-class tools; grep + rg bracket them.
    dispatch). Closing this needs either MSRV bump to 1.89+ for
    runtime-detected AVX-512, or a Teddy implementation at AVX2
    parity. Parallel typedcaps ties/wins wall-clock.
-2. **No general regex engine** (regex/fancy-regex unchallenged
+2. **General regex scan speed** (fast::Regex Pike VM landed round 6; regex crate DFA still wins most scans — next: lazy DFA / SIMD first-set)
    beyond literal/multi/prefix-digits shapes).
 3. **foldhash wins large-input hash** by ~25%.
 4. **cat/sendfile wins streaming copy**; typedcaps has no

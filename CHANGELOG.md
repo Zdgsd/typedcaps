@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `fast::Regex`: general regular expressions (Thompson NFA / Pike
+  VM, linear time, leftmost-first, byte-oriented). Literals, `.`,
+  classes, `\d\w\s` (+negations), anchors `^$\A\z\b\B`,
+  greedy/lazy quantifiers incl. `{n,m}`, alternation, groups.
+  Required-literal / first-byte prefilters; compile-once
+  `is_match`/`find`/`count`. No backreferences/look-around/Unicode
+  classes. Benchmarks vs the regex crate in COMPETITOR_MATRIX.md.
+
+### Added
 - Teddy prefilter (nibble-shuffle, up to 8 patterns) for
   multi-literal and case-insensitive search; whole-buffer AVX2
   span scans with 128-byte unroll + prefetch; single-file search
