@@ -40,6 +40,26 @@ fn transitive_violation_caught() {
 }
 
 #[test]
+fn use_aliases_caught() {
+    let (ok, out) = check("bad_alias.rs");
+    assert!(!ok);
+    assert!(
+        out.contains("sneaky_alias") && out.contains("uses Fs"),
+        "{out}"
+    );
+    assert!(
+        out.contains("sneaky_sock") && out.contains("uses Net"),
+        "{out}"
+    );
+}
+
+#[test]
+fn tricky_literals_and_lookalikes_pass() {
+    let (ok, out) = check("good_tricky.rs");
+    assert!(ok, "{out}");
+}
+
+#[test]
 fn net_exec_env_clock_caught() {
     let (ok, out) = check("bad_net_exec_env.rs");
     assert!(!ok);

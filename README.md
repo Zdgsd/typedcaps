@@ -14,9 +14,24 @@ runtime cost, rustc soundness underneath.
 typedcaps = "0.1"
 ```
 
-**Status:** v0.1.1 published on crates.io (2026-12-28), CI green
+**Status:** v0.1.2 published on crates.io (2026-12-28), CI green
 (stable + MSRV 1.70 + fmt/clippy + docs), MIT, zero dependencies.
 Docs live at https://docs.rs/typedcaps.
+
+## One crate, not two versions
+
+typedcaps is a **single crate**. There is no separate "fast
+edition", no feature flag to enable, and no second package:
+
+- **Core** — capability tokens, checker, refinements, property
+  tests, verify blocks (sections 1-6 below).
+- **`typedcaps::fast` module** — optional-to-call fast helpers
+  (streaming substring search, AVX2/SWAR memchr, buffer-reuse JSON,
+  parallel tree walk, fast hash) in the same crate, always included.
+
+Existing Rust programs run unchanged; adopt guarantees
+function-by-function. Helpers you never call are removed by the
+linker, so the `fast` module costs nothing when unused.
 
 ## Features
 
@@ -111,16 +126,19 @@ and honest losses in [BENCHMARKS.md](BENCHMARKS.md)):
 
 | workload | Blood 0.0.25 | plain Rust | Rust+typedcaps (fast helpers) |
 |---|---|---|---|
-| search 50MB | **46.0ms** | 93.2ms | 46.6ms |
-| tree walk 10k | 34.1ms | 25.7ms | **25.7ms** |
-| JSON 100k | 16.1ms | 20.1ms | **10.2ms** |
-| hash 100MB | 289ms | 283ms | **285ms** |
-| binary (stripped) | **270KB** | 359KB | 359KB |
+| search 50MB | 45.9ms | 83.2ms | **18.7ms** (streaming) |
+| tree walk 10k | 30.4ms | 23.8ms | **8.6ms** (parallel) |
+| JSON 100k | 15.9ms | 21.0ms | **10.6ms** |
+| hash 100MB (FNV) | 286.7ms | 284.9ms | 287.5ms (tie) |
+| binary (stripped) | **275KB** | 313KB | 282KB (hello, opt-z) |
 
-`typedcaps::fast` ships zero-dependency AVX2/SWAR memchr substring
-search and a buffer-reuse JSON item writer/parser, gated behind the
-same capability tokens. Blood still wins binary size and JSON
-ergonomics (one-line derive vs specialized writer).
+`typedcaps::fast` ships zero-dependency streaming substring search
+(read+search in 1MiB chunks, never materializes the file - 2.5x
+Blood here), AVX2/SWAR memchr, buffer-reuse JSON, parallel walk,
+and a fast hash, gated behind the same capability tokens. Blood
+still wins binary size (smaller runtime than Rust std; typedcaps
+itself adds ~0 - see BENCHMARKS.md) and JSON ergonomics (one-line
+derive vs specialized writer).
 
 ## Zero runtime cost
 
@@ -159,7 +177,7 @@ that is a rustc-driver project, not a macro project.
 ## Run
 
 ```sh
-cargo test --offline                 # 9 lib + 4 checker tests
+cargo test --offline                 # 15 lib + 6 checker + doctests
 ./check_compile_fail.sh              # 3 compile-fail proofs
 cargo run --offline --example agent_api
 cargo run --release --offline --example bench

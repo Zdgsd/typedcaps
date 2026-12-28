@@ -1,8 +1,24 @@
 [package]
 name = "typedcaps"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
+rust-version = "1.70"
 description = "Typed capabilities for Rust: declare what a function needs, prove what it does."
 license = "MIT"
+repository = "https://github.com/crabbyfiles/typedcaps"
+homepage = "https://github.com/crabbyfiles/typedcaps"
+documentation = "https://docs.rs/typedcaps"
+readme = "README.md"
+keywords = ["capabilities", "effects", "refinement-types", "property-testing", "model-checking"]
+categories = ["development-tools::testing", "rust-patterns"]
 
 [dependencies]
+
+# One crate: capability core + `fast` module, always included, no
+# feature flags. This profile only affects binaries/examples built
+# from this package (typedcaps-check, benches); Cargo ignores
+# profiles of dependencies, so downstream crates keep their own.
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

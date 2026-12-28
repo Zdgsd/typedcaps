@@ -53,6 +53,23 @@ needs! {
                 let d = std::fs::read(arg).unwrap();
                 println!("{}", typedcaps::fast::count_substring(&d, b"ERROR"))
             }
+            "search_stream" => {
+                println!("{}", typedcaps::fast::count_substring_file(Path::new(arg), b"ERROR").unwrap())
+            }
+            "walk_fast" => {
+                let (c, s) = typedcaps::fast::walk_count_size(Path::new(arg)).unwrap();
+                println!("{c} {s}")
+            }
+            "walk_par" => {
+                let (c, s) = typedcaps::fast::walk_count_size_parallel(Path::new(arg), 0).unwrap();
+                println!("{c} {s}")
+            }
+            "hash_fast" => {
+                // Different hash than FNV (see fast::fast_hash):
+                // output intentionally not comparable to hash mode.
+                let d = std::fs::read(arg).unwrap();
+                println!("{}", typedcaps::fast::fast_hash(&d, 0))
+            }
             "json_fast" => {
                 let mut total = 0u64;
                 let mut buf = String::with_capacity(64);

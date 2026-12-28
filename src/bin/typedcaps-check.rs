@@ -35,8 +35,13 @@ fn forbidden(cap: &str) -> &'static [&'static str] {
             "fs::copy",
             "fs::metadata",
             "fs::read_dir",
+            "fs::canonicalize",
+            "fs::hard_link",
+            "fs::soft_link",
+            "fs::set_permissions",
             "File::open",
             "File::create",
+            "File::options",
             "OpenOptions::",
         ],
         "Net" => &[
@@ -52,9 +57,12 @@ fn forbidden(cap: &str) -> &'static [&'static str] {
             "env::var",
             "env::args",
             "env::set_var",
+            "env::remove_var",
+            "env::current_dir",
+            "env::temp_dir",
             "var_os(",
         ],
-        "Clock" => &["SystemTime::now", "Instant::now"],
+        "Clock" => &["SystemTime::now", "Instant::now", "thread::sleep"],
         "Host" => &["std::process::id", "process::id("],
         _ => &[],
     }
@@ -113,6 +121,62 @@ fn strip(src: &str) -> String {
                     out.push(if bytes[i] == '\n' { '\n' } else { ' ' });
                     i += 1;
                 }
+            }
+        } else if c == 'r' && (i == 0 || !is_ident(bytes[i - 1])) && {
+            // raw string: r"..." or r#"..."# etc.
+            let mut h = i + 1;
+            while h < bytes.len() && bytes[h] == '#' {
+                h += 1;
+            }
+            h < bytes.len() && bytes[h] == '"'
+        } {
+            let mut h = i + 1;
+            while h < bytes.len() && bytes[h] == '#' {
+                h += 1;
+            }
+            let hashes = h - (i + 1);
+            // copy opener, blank contents until closing quote+hashes
+            out.resize(out.len() + (h - i + 1), ' ');
+            i = h + 1;
+            while i < bytes.len() {
+                if bytes[i] == '"' && (0..hashes).all(|k| bytes.get(i + 1 + k) == Some(&'#')) {
+                    out.resize(out.len() + hashes + 1, ' ');
+                    i += 1 + hashes;
+                    break;
+                }
+                out.push(if bytes[i] == '\n' { '\n' } else { ' ' });
+                i += 1;
+            }
+        } else if c == '\'' && {
+            // char literal ('x', '{', '\n', '\u{1f600}') vs lifetime ('a)
+            let n1 = bytes.get(i + 1).copied().unwrap_or('\0');
+            let n2 = bytes.get(i + 2).copied().unwrap_or('\0');
+            n2 == '\'' || (n1 == '\\' && n2 != '\0')
+        } {
+            // blank the whole char literal so '{' etc. cannot confuse
+            // brace matching
+            out.push(' ');
+            i += 1;
+            while i < bytes.len() && bytes[i] != '\'' {
+                if bytes[i] == '\\' {
+                    out.push(' ');
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == 'u' {
+                        // \u{...}
+                        while i < bytes.len() && bytes[i] != '}' {
+                            out.push(' ');
+                            i += 1;
+                        }
+                    }
+                }
+                if i < bytes.len() {
+                    out.push(' ');
+                    i += 1;
+                }
+            }
+            if i < bytes.len() {
+                out.push(' ');
+                i += 1;
             }
         } else if c == '"' {
             out.push('"');
@@ -308,8 +372,56 @@ fn normalize(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// `use std::fs as f;` style aliases: alias name -> capability.
+/// Catches the classic evasion `use std::fs as f; f::read(..)`.
+fn extract_aliases(stripped: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in stripped.lines() {
+        let norm = normalize(line);
+        let Some(use_pos) = norm.find("use") else {
+            continue;
+        };
+        let rest = &norm[use_pos + 3..];
+        let Some(as_pos) = rest.find("as") else {
+            continue;
+        };
+        let path = &rest[..as_pos];
+        let alias: String = rest[as_pos + 2..]
+            .chars()
+            .take_while(|c| is_ident(*c))
+            .collect();
+        if alias.is_empty() {
+            continue;
+        }
+        for cap in CAPS {
+            if forbidden(cap)
+                .iter()
+                .any(|p| path.contains(p.trim_end_matches("::").trim_end_matches('(')))
+            {
+                out.push((alias.clone(), cap.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Pattern present with an identifier boundary before it, so
+/// `myfs::read` does not match `fs::read` and `xstd::fs` does not
+/// match `std::fs`.
+fn contains_bounded(norm: &str, pat: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = norm[start..].find(pat) {
+        let abs = start + pos;
+        if abs == 0 || !is_ident(norm[..abs].chars().last().unwrap_or(' ')) {
+            return true;
+        }
+        start = abs + pat.len();
+    }
+    false
+}
+
 /// Direct forbidden use: cap -> (pattern, line offset within body)
-fn direct_use(f: &FnInfo) -> BTreeMap<String, (String, usize)> {
+fn direct_use(f: &FnInfo, aliases: &[(String, String)]) -> BTreeMap<String, (String, usize)> {
     let mut found = BTreeMap::new();
     for (off, line) in f.body.lines().enumerate() {
         let norm = normalize(line);
@@ -318,9 +430,17 @@ fn direct_use(f: &FnInfo) -> BTreeMap<String, (String, usize)> {
                 continue;
             }
             for pat in forbidden(cap) {
-                if norm.contains(pat) {
+                if contains_bounded(&norm, pat) {
                     found.insert(cap.to_string(), (pat.to_string(), off));
                     break;
+                }
+            }
+            if !found.contains_key(cap) {
+                for (alias, acap) in aliases {
+                    if acap == cap && contains_bounded(&norm, &format!("{alias}::")) {
+                        found.insert(cap.to_string(), (format!("{alias}:: (alias)"), off));
+                        break;
+                    }
                 }
             }
         }
@@ -399,6 +519,7 @@ fn main() -> ExitCode {
     }
 
     let mut all_fns: Vec<FnInfo> = Vec::new();
+    let mut aliases_by_file: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
     let mut diags: Vec<Diag> = Vec::new();
     for file in &files {
         let Ok(src) = std::fs::read_to_string(file) else {
@@ -421,6 +542,7 @@ fn main() -> ExitCode {
             }
         }
         let stripped = strip(&src);
+        aliases_by_file.insert(file.clone(), extract_aliases(&stripped));
         all_fns.extend(extract_fns(file, &src, &stripped));
     }
 
@@ -430,7 +552,13 @@ fn main() -> ExitCode {
     for f in &all_fns {
         let entry = required.entry(f.name.clone()).or_default();
         entry.extend(f.declared.iter().cloned());
-        entry.extend(direct_use(f).into_keys());
+        entry.extend(
+            direct_use(
+                f,
+                aliases_by_file.get(&f.file).map(|v| &v[..]).unwrap_or(&[]),
+            )
+            .into_keys(),
+        );
     }
     loop {
         let mut changed = false;
@@ -454,7 +582,10 @@ fn main() -> ExitCode {
     }
 
     for f in &all_fns {
-        let direct = direct_use(f);
+        let direct = direct_use(
+            f,
+            aliases_by_file.get(&f.file).map(|v| &v[..]).unwrap_or(&[]),
+        );
         let req = required.get(&f.name).cloned().unwrap_or_default();
         for cap in &req {
             // Host functions that mint the cap via provide! in-scope

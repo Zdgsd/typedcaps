@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-28
+
+### Added
+- `fast::count_substring_reader` / `count_substring_file`: streaming
+  read+search (1MiB chunks, boundary-safe), ~2.5x Blood on 50MB search.
+- `fast::walk_count_size` / `walk_count_size_parallel`,
+  `fast::fnv1a`, `fast::fast_hash`.
+- Checker: `use std::fs as f` alias detection, raw-string and
+  char-literal stripping, identifier-boundary matching (no
+  `myfs::read` false positives), more forbidden paths.
+- README: one-crate clarification (core + `fast` module, no second
+  version/feature flag).
+
 ## [0.1.1] - 2026-12-28
 
 ### Added

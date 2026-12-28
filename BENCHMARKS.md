@@ -75,3 +75,41 @@ cargo run --release --example bench_three_way -- search <log>
 cargo run --release --example bench_three_way -- search_fast <log>
 cargo run --release --example bench_three_way -- json_fast
 ```
+
+## Update 2026-12-28 (later): streaming search + parallel walk
+
+Same methodology (identical inputs/outputs verified, interleaved
+rotating order, 15 rounds, min/median). VM load was high (load avg
+~8), so medians bounce; mins are the comparison. Blood walk uses
+the `Fs.stat` variant binary.
+
+| workload | Blood | plain Rust | typedcaps | typedcaps fast |
+|---|---|---|---|---|
+| search 50MB | 45.9/74.5ms | 83.2/121.2 | 100.0/115.0 | **18.7/20.0ms streaming** (46.3/68.0 in-memory) |
+| walk 10k | 30.4/36.1 | 23.8/26.8 | 22.8/25.6 | 22.5/25.7, **8.6/10.6 parallel** |
+| JSON 100k | 15.9/17.5 | 21.0/26.4 | 19.9/23.5 | **10.6/13.3** |
+| hash 100MB FNV | 286.7/433.4 | 284.9/466.7 | 287.5/522.6 | tie (serial chain) |
+| startup | 1.2/1.3 | 1.1/1.4 | 1.2/1.2 | tie |
+
+Why streaming wins search: `fs::read` materializes 50MB (allocation
++ page faults + a second pass), while `count_substring_file` reads
+1MiB chunks into a reused buffer and searches each while cache-hot.
+Blood's stdlib search is fast, but it also reads-then-searches.
+Parallel walk uses a shared directory stack across threads (4 CPUs
+visible here); single-threaded walk is already ahead of Blood.
+`fast::fast_hash` (different hash, output not comparable to FNV)
+hashes the same 100MB in 91.3/95.3ms — ~3x FNV — for callers who
+need a hash rather than FNV specifically.
+
+## Binary size: where the gap is
+
+Blood full bench binary: 275KB. Plain Rust bench (strip+lto):
+313KB. typedcaps hello (strip+lto+opt-z+panic-abort): 282KB;
+full typedcaps bench example with every fast helper linked: 352KB
+(opt-z) / 378KB (opt-3). The gap is Rust std (formatting, panic,
+threading machinery statically linked), not typedcaps: plain Rust
+and Rust+typedcaps were the same 359KB in the first run, and unused
+`fast` helpers are dead-code eliminated. Options to shrink a Rust
+binary: `strip`, `lto`, `codegen-units=1` (set in this crate's
+release profile for its own binaries), plus downstream
+`opt-level="z"` and `panic="abort"` if the app accepts them.
