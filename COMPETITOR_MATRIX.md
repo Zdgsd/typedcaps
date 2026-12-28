@@ -28,7 +28,7 @@ source; Blood 0.0.25.
 | count byte / lines | memchr iter, wc, grep -c, tokei, scc, cloc | count_byte 3.1-3.7 | **memchr iter 1.3-1.7** | LOSS in-memory; WIN vs tokei (r1: 98 vs 1129, diff job) |
 | multi-pattern count | aho-corasick, regex alt | **22.5-25.4** | aho 41-87, regex 34-90 | **WIN** (new count_substrings) |
 | prefix+digits (`status=\d+`) | regex, fancy-regex | **16.6-18.2** | regex 32-34 | **WIN** (new count_prefix_digits) |
-| general regex (10MB log count, round 8) | regex, fancy-regex | fast::Regex anchored tail plan + streaming candidate scans: `\d+` 20.6, worker-\d+ 3.7, status=\d+ 3.6, status-alt 3.7, ms=\d{2,3}\b 4.2, date 6.8, alt 1.4, `.*ERROR.*` 10.3, `[A-Z]{4,}` 10.4, user=\w+ 3.9, compile 1.6-4.5us (r6) | regex 1.13.1: `\d+` 52.3, worker 6.6, status=\d+ 6.4, status-alt 5.8, ms 5.1, date 9.2, alt 1.8, `.*ERROR.*` 32.7, `[A-Z]{4,}` 30.0, user 7.8 | **WIN all 12 patterns raced (identical counts asserted)**; fancy-regex untested |
+| general regex (10MB log count, round 8) | regex, fancy-regex | fast::Regex anchored tail plan + streaming candidate scans: `\d+` 20.6, worker-\d+ 3.7, status=\d+ 3.6, status-alt 3.7, ms=\d{2,3}\b 4.2, date 6.8, alt 1.4, `.*ERROR.*` 10.3, `[A-Z]{4,}` 10.4, user=\w+ 3.9, compile 1.6-4.5us (r6) | regex 1.13.1: `\d+` 52.3, worker 6.6, status=\d+ 6.4, status-alt 5.8, ms 5.1, date 9.2, alt 1.8, `.*ERROR.*` 32.7, `[A-Z]{4,}` 30.0, user 7.8 | **WIN all 12 patterns raced (identical counts asserted)**; fancy-regex raced round 9 (below) |
 | walk count+size 10k | fd, find, ls, ignore, walkdir, jwalk | **par 8.7-17.7, seq 22-23.5** | ignore par 17.7-21.0, walkdir 31-35, fd 87 (r1, prints paths), find CLI 10.4 (count only, no size) | **WIN** vs crates; find count-only not like-for-like |
 | cat/stream 50MB | bat, cat, std io::copy | 283.9 (r1) | bat 8611 (r1), cat CLI 9.0 to /dev/null (sendfile) | WIN vs bat; **LOSS vs cat/sendfile** |
 | JSON serialize item | serde_json, simd-json, json crate | **5.5** | serde_json reuse 6.1-11.8 | **WIN** (specialized writer) |
@@ -87,7 +87,7 @@ source. ag/ack are grep-class tools; grep + rg bracket them.
 2. **General regex** dense-match and anchored-candidate losses
    closed in round 8 (tail plan + streaming scans, table below).
    Remaining: patterns outside the plan shape still take the
-   DFA/Pike path per candidate; fancy-regex untested.
+   DFA/Pike path per candidate; fancy-regex raced round 9 (below).
 3. **foldhash wins large-input hash** by ~25%.
 4. **cat/sendfile wins streaming copy**; typedcaps has no
    sendfile helper yet.
@@ -186,3 +186,58 @@ shared VM (absolute times inflated; ratios indicative):
 Differential tests: plan interpreter vs Pike VM anchored ends
 at every start position over 28 patterns, count vs iterated
 find, plus the round 7 DFA-vs-Pike suite. Zero dependencies.
+
+## Round 9 additions (regex vs fancy-regex)
+
+fast::Regex plan gained alternation-of-class-runs
+(`[A-Z]+|[a-z]+`), repeat-of-sequence (`(\d+-?)+`,
+`(?:ERROR|WARN)+`, continuation-based backtracking with a
+depth guard bailing to DFA/Pike), run-then-literal occurrence
+positions instead of byte-by-byte length backtracking
+(`.*status=`), count candidates from literal occurrences for
+`<run><literal>` (`(\w+)=(\d+)`) and `.*<literal>` line starts,
+required-literal existence pre-check, and fail-skip past a
+leading greedy run. Zero runtime dependencies; fancy-regex
+0.22.0 is a dev-dependency for the bench example only
+(`examples/bench_fancy.rs`).
+
+10MB log (120,981 lines), count, 7 interleaved rounds,
+identical counts asserted, min ms. Quiet-machine rerun was
+attempted; the shared VM stayed contended (load ~2.4-4.4 on a
+1.5-core quota, medians up to ~2x mins), so ratios are
+indicative and absolute times inflated.
+
+| pattern | count | round 9 | fancy-regex 0.22 | verdict |
+|---|---|---|---|---|
+| `\d+` | 1128973 | **22.2** | 154.4 | WIN |
+| `worker-\d+` | 120981 | **4.9** | 14.1 | WIN |
+| `status=\d+` | 120981 | **4.8** | 13.7 | WIN |
+| `status=(200|404|500)` | 60415 | **6.2** | 11.7 | WIN |
+| `ms=\d{2,3}\b` | 119813 | **5.4** | 12.0 | WIN |
+| `\d{4}-\d{2}-\d{2}` | 120981 | **8.1** | 17.1 | WIN |
+| `ERROR|WARN|FATAL` | 5272 | **1.4** | 1.8 | WIN |
+| `.*ERROR.*` | 1230 | **1.6** | 33.4 | WIN |
+| `[A-Z]{4,}` | 120981 | **6.7** | 45.6 | WIN |
+| `user=\w+` | 120981 | **6.7** | 19.3 | WIN |
+| `\bERROR\b` | 1230 | **0.56** | 0.63 | WIN |
+| `zzqqx\d+` (no match) | 0 | 0.49 | **0.36** | LOSS absent-literal scan |
+| `(\w+)=(\d+)` | 241962 | **24.8** | 101.4 | WIN (was 498 pre-round) |
+| `(\d{4})-(\d{2})-(\d{2})` | 120981 | **8.1** | 17.4 | WIN |
+| `[A-Z]+|[a-z]+` | 1250409 | **50.0** | 217.4 | WIN (was 576) |
+| `\w+\s\w+` | 725886 | **66.7** | 114.3 | WIN |
+| `.*status=\d+.*` | 120981 | **64.3** | 83.4 | WIN (was 298) |
+| `(ERROR|WARN|INFO|FATAL)+` | 120981 | **11.8** | 18.0 | WIN |
+| `(\d+-?)+` | 887011 | **109.3** | 183.6 | WIN (was 421) |
+| `"[^"]*"` | 120981 | **7.6** | 17.6 | WIN |
+| `.*?"` | 241962 | **25.8** | 129.5 | WIN |
+| `[^\s]+@[^\s]+` (no match) | 0 | **0.28** | 32.6 | WIN |
+| `(foo|bar|baz)+qux` (no match) | 0 | 1.83 | **0.92** | LOSS absent-literal scan |
+| `status=[0-9]{3}\s+ms=[0-9]+` | 120981 | **8.6** | 19.5 | WIN |
+| compile `status=\d+` | - | **9.6us** | 62.4us | WIN |
+| compile `(\w+)=(\d+)` | - | **9.8us** | 925.7us | WIN |
+
+Remaining losses are absent-literal scans, where the
+substring/memchr kernels in the regex stack scan faster than
+the in-crate AVX2 kernels under this quota. Note fancy-regex
+also supports look-around/backreferences, which fast::Regex
+does not; this race covers the shared subset only.

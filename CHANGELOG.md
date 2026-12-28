@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   straight-line/class-run anchored fast path. Pike VM remains the
   fallback on DFA state overflow. Round 7 numbers in
   COMPETITOR_MATRIX.md.
+- `fast::Regex` performance round 9: plan alternation-of-runs
+  and repeat-of-sequence, run-then-literal occurrence
+  positions, literal-occurrence count candidates, and
+  required-literal existence pre-check. Benchmarked against
+  fancy-regex (dev-dependency only) in COMPETITOR_MATRIX.md.
 
 ### Added
 - Teddy prefilter (nibble-shuffle, up to 8 patterns) for

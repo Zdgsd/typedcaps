@@ -22,3 +22,6 @@ categories = ["development-tools::testing", "rust-patterns"]
 strip = true
 lto = true
 codegen-units = 1
+
+[dev-dependencies]
+fancy-regex = "0.22.0"

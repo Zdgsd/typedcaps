@@ -1208,20 +1208,45 @@ unsafe fn scan_set_candidates_avx2<F: FnMut(usize) -> usize>(
 // the DFA/Pike path, so worst-case behaviour stays linear.
 
 #[derive(Debug, Clone)]
+struct RunSpec {
+    digit: bool,
+    class: Class,
+    neg_class: Class,
+    neg_tables: ([u8; 32], [u8; 32]),
+    min: u32,
+    max: Option<u32>,
+    greedy: bool,
+}
+
+#[derive(Debug, Clone)]
 enum PlanItem {
     Lit(Vec<u8>),
     Class(Class),
-    Run {
-        digit: bool,
-        class: Class,
-        neg_class: Class,
-        neg_tables: ([u8; 32], [u8; 32]),
+    Run(RunSpec),
+    Assert(Assert),
+    AltLit(Vec<Vec<u8>>),
+    /// Alternation of class runs, e.g. `[A-Z]+|[a-z]+`.
+    AltRun(Vec<RunSpec>),
+    /// Repeat of a plannable sequence, e.g. `(\d+-?)+`.
+    SeqRepeat {
+        seq: Vec<PlanItem>,
         min: u32,
         max: Option<u32>,
         greedy: bool,
     },
-    Assert(Assert),
-    AltLit(Vec<Vec<u8>>),
+}
+
+fn make_run(class: Class, min: u32, max: Option<u32>, greedy: bool) -> RunSpec {
+    let neg_class = neg(class);
+    RunSpec {
+        digit: class == digit_class(),
+        neg_tables: class_tables(&neg_class),
+        class,
+        neg_class,
+        min,
+        max,
+        greedy,
+    }
 }
 
 fn plan_exact_literal(ast: &Ast, out: &mut Vec<u8>) -> bool {
@@ -1287,16 +1312,7 @@ fn plan_push_run(
         }
         return;
     }
-    let neg_class = neg(class);
-    items.push(PlanItem::Run {
-        digit: class == digit_class(),
-        neg_tables: class_tables(&neg_class),
-        class,
-        neg_class,
-        min,
-        max,
-        greedy,
-    });
+    items.push(PlanItem::Run(make_run(class, min, max, greedy)));
 }
 
 /// Append `ast` to the plan; false if the shape is not plannable.
@@ -1334,6 +1350,24 @@ fn plan_push(ast: &Ast, items: &mut Vec<PlanItem>) -> bool {
                     _ => all_class = false,
                 }
             }
+            // Alternation of class runs: `[A-Z]+|[a-z]+`.
+            let mut runs: Vec<RunSpec> = Vec::new();
+            let mut all_runs = alts.len() <= 16;
+            for a in alts {
+                match a {
+                    Ast::Class(c) => runs.push(make_run(*c, 1, Some(1), true)),
+                    Ast::Repeat {
+                        node,
+                        min,
+                        max,
+                        greedy,
+                    } => match node.as_ref() {
+                        Ast::Class(c) => runs.push(make_run(*c, *min, *max, *greedy)),
+                        _ => all_runs = false,
+                    },
+                    _ => all_runs = false,
+                }
+            }
             if all_lit && lits.len() <= 16 {
                 if lits.iter().all(|l| l.len() == 1) {
                     let mut c: Class = [0; 4];
@@ -1347,6 +1381,9 @@ fn plan_push(ast: &Ast, items: &mut Vec<PlanItem>) -> bool {
                 true
             } else if all_class {
                 plan_push_run(items, union, 1, Some(1), true);
+                true
+            } else if all_runs && runs.iter().any(|r| r.max != Some(1)) {
+                items.push(PlanItem::AltRun(runs));
                 true
             } else {
                 false
@@ -1401,6 +1438,22 @@ fn plan_push(ast: &Ast, items: &mut Vec<PlanItem>) -> bool {
                             return true;
                         }
                     }
+                    // Repeat of a plannable sequence: `(\d+-?)+`,
+                    // `(?:ERROR|WARN)+`. The sequence must consume
+                    // at least one byte on some path through its
+                    // first item, or be able to match empty only
+                    // via bounded items (step cap guards the rest).
+                    if let Some(seq) = build_plan(node) {
+                        if seq.len() <= 16 {
+                            items.push(PlanItem::SeqRepeat {
+                                seq,
+                                min,
+                                max,
+                                greedy,
+                            });
+                            return true;
+                        }
+                    }
                     false
                 }
             }
@@ -1421,9 +1474,11 @@ fn plan_item_can_empty(item: &PlanItem) -> bool {
     match item {
         PlanItem::Lit(l) => l.is_empty(),
         PlanItem::Class(_) => false,
-        PlanItem::Run { min, .. } => *min == 0,
+        PlanItem::Run(r) => r.min == 0,
         PlanItem::Assert(_) => true,
         PlanItem::AltLit(branches) => branches.iter().any(|b| b.is_empty()),
+        PlanItem::AltRun(runs) => runs.iter().any(|r| r.min == 0),
+        PlanItem::SeqRepeat { seq, min, .. } => *min == 0 || seq.iter().all(plan_item_can_empty),
     }
 }
 
@@ -1431,8 +1486,16 @@ fn plan_item_first(item: &PlanItem) -> Option<Class> {
     match item {
         PlanItem::Lit(l) => l.first().map(|&b| class_single(b)),
         PlanItem::Class(c) => Some(*c),
-        PlanItem::Run { class, .. } => Some(*class),
+        PlanItem::Run(r) => Some(r.class),
         PlanItem::Assert(_) => None,
+        PlanItem::AltRun(runs) => {
+            let mut c: Class = [0; 4];
+            for r in runs {
+                class_union(&mut c, &r.class);
+            }
+            Some(c)
+        }
+        PlanItem::SeqRepeat { seq, .. } => seq.first().and_then(plan_item_first),
         PlanItem::AltLit(branches) => {
             let mut c: Class = [0; 4];
             for b in branches {
@@ -1449,31 +1512,86 @@ fn plan_item_first(item: &PlanItem) -> Option<Class> {
 /// bounded, a tail run, or followed by a disjoint first byte, so
 /// a failed attempt cannot rescan an unbounded span per candidate.
 fn plan_candidate_safe(items: &[PlanItem]) -> bool {
+    fn run_safe(class: &Class, min: u32, max: Option<u32>, items: &[PlanItem], i: usize) -> bool {
+        if min > 1024 {
+            return false;
+        }
+        let tail = items[i + 1..]
+            .iter()
+            .all(|it| matches!(it, PlanItem::Assert(_)));
+        let bounded = matches!(max, Some(m) if m - min <= 64);
+        let disjoint_next = match items.get(i + 1) {
+            Some(next) if !plan_item_can_empty(next) => match plan_item_first(next) {
+                Some(first) => (0..4).all(|w| class[w] & first[w] == 0),
+                None => false,
+            },
+            _ => false,
+        };
+        tail || bounded || disjoint_next
+    }
     for (i, item) in items.iter().enumerate() {
-        if let PlanItem::Run {
-            class, min, max, ..
-        } = item
-        {
-            if *min > 1024 {
-                return false;
+        match item {
+            PlanItem::Run(r) => {
+                if !run_safe(&r.class, r.min, r.max, items, i) {
+                    return false;
+                }
             }
-            let tail = items[i + 1..]
-                .iter()
-                .all(|it| matches!(it, PlanItem::Assert(_)));
-            let bounded = matches!(max, Some(m) if m - min <= 64);
-            let disjoint_next = match items.get(i + 1) {
-                Some(next) if !plan_item_can_empty(next) => match plan_item_first(next) {
-                    Some(first) => (0..4).all(|w| class[w] & first[w] == 0),
-                    None => false,
-                },
-                _ => false,
-            };
-            if !tail && !bounded && !disjoint_next {
-                return false;
+            PlanItem::AltRun(runs) => {
+                // Each branch run must be safe against what follows
+                // the alternation; branch classes may overlap (the
+                // interpreter tries them in order, step-capped).
+                for r in runs {
+                    if !run_safe(&r.class, r.min, r.max, items, i) {
+                        return false;
+                    }
+                }
             }
+            PlanItem::SeqRepeat { seq, .. } => {
+                // Sequence itself must be candidate-safe and make
+                // progress: first item cannot match empty, so each
+                // iteration consumes input (or fails fast).
+                if !plan_candidate_safe(seq) || seq.first().map_or(true, plan_item_can_empty) {
+                    return false;
+                }
+            }
+            _ => {}
         }
     }
     true
+}
+
+/// After a failed anchored attempt at `cand`, positions inside a
+/// leading greedy run cannot match either when the next item's
+/// first byte is disjoint from the run class: a start inside the
+/// run sees the same run end and the same suffix. Returns the
+/// run end to resume scanning from, when that applies.
+fn plan_fail_skip(items: &[PlanItem], hay: &[u8], cand: usize) -> Option<usize> {
+    let (run, next) = match (items.first(), items.get(1)) {
+        (Some(PlanItem::Run(r)), Some(next)) => (r, next),
+        _ => return None,
+    };
+    if !run.greedy || run.min == 0 || plan_item_can_empty(next) {
+        return None;
+    }
+    let first = plan_item_first(next)?;
+    if (0..4).any(|w| run.class[w] & first[w] != 0) {
+        return None;
+    }
+    let cap = run.max.map(|m| m as usize).unwrap_or(usize::MAX);
+    let len = plan_run_len(
+        run.digit,
+        &run.class,
+        &run.neg_class,
+        &run.neg_tables,
+        hay,
+        cand,
+        cap,
+    );
+    if len > 0 {
+        Some(cand + len)
+    } else {
+        None
+    }
 }
 
 fn assert_ok_at(a: Assert, hay: &[u8], pos: usize) -> bool {
@@ -1559,15 +1677,16 @@ fn plan_match_items(items: &[PlanItem], hay: &[u8], start: usize) -> Result<Opti
                 }
                 return Ok(None);
             }
-            PlanItem::Run {
-                digit,
-                class,
-                neg_class,
-                neg_tables,
-                min,
-                max,
-                greedy,
-            } => {
+            PlanItem::Run(r) => {
+                let (digit, class, neg_class, neg_tables, min, max, greedy) = (
+                    &r.digit,
+                    &r.class,
+                    &r.neg_class,
+                    &r.neg_tables,
+                    &r.min,
+                    &r.max,
+                    &r.greedy,
+                );
                 if max == &Some(*min) {
                     // Exact-length run: scalar class checks.
                     let n = *min as usize;
@@ -1635,6 +1754,57 @@ fn plan_match_items(items: &[PlanItem], hay: &[u8], start: usize) -> Result<Opti
                 }
                 break; // branching run: recursive matcher
             }
+            PlanItem::SeqRepeat {
+                seq,
+                min,
+                max,
+                greedy: true,
+            } if idx + 1 == items.len() => {
+                // Tail repeat of `[run, optional single byte]`
+                // (`(\d+-?)+`): iterate directly, no recursion.
+                if let [PlanItem::Run(r), PlanItem::AltLit(branches)] = seq.as_slice() {
+                    let n_singles = branches.iter().filter(|b| b.len() == 1).count();
+                    if branches.iter().any(|b| b.is_empty())
+                        && n_singles + 1 == branches.len()
+                        && r.greedy
+                        && branches
+                            .iter()
+                            .filter(|b| b.len() == 1)
+                            .all(|b| !class_has(&r.class, b[0]))
+                    {
+                        let mut done = 0u32;
+                        loop {
+                            if max.is_some_and(|m| done >= m) {
+                                break;
+                            }
+                            let cap = r.max.map(|m| m as usize).unwrap_or(usize::MAX);
+                            let run = plan_run_len(
+                                r.digit,
+                                &r.class,
+                                &r.neg_class,
+                                &r.neg_tables,
+                                hay,
+                                pos,
+                                cap,
+                            );
+                            if run < r.min as usize {
+                                break;
+                            }
+                            pos += run;
+                            done += 1;
+                            if pos < hay.len()
+                                && branches.iter().any(|b| b.len() == 1 && b[0] == hay[pos])
+                            {
+                                pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        return Ok(if done >= *min { Some(pos) } else { None });
+                    }
+                }
+                break;
+            }
             _ => break, // AltLit with following items
         }
     }
@@ -1642,44 +1812,151 @@ fn plan_match_items(items: &[PlanItem], hay: &[u8], start: usize) -> Result<Opti
         return Ok(Some(pos));
     }
     let mut steps = 0;
-    plan_match_go(items, idx, hay, pos, &mut steps)
+    plan_match_go(items, idx, hay, pos, &mut steps, &PlanCont::Done)
 }
 
 /// Anchored plan match at `start`. Err(()) = step cap exceeded,
 /// caller falls back to DFA/Pike from the same start.
+/// Continuation for plan backtracking across sequence repeats.
+enum PlanCont<'a> {
+    Done,
+    Item {
+        items: &'a [PlanItem],
+        idx: usize,
+        next: &'a PlanCont<'a>,
+    },
+    Repeat {
+        seq: &'a [PlanItem],
+        min: u32,
+        max: Option<u32>,
+        greedy: bool,
+        done: u32,
+        iter_start: usize,
+        next: &'a PlanCont<'a>,
+    },
+}
+
+fn plan_apply_cont(
+    cont: &PlanCont,
+    hay: &[u8],
+    pos: usize,
+    steps: &mut u32,
+) -> Result<Option<usize>, ()> {
+    match cont {
+        PlanCont::Done => Ok(Some(pos)),
+        PlanCont::Item { items, idx, next } => plan_match_go(items, *idx, hay, pos, steps, next),
+        PlanCont::Repeat {
+            seq,
+            min,
+            max,
+            greedy,
+            done,
+            iter_start,
+            next,
+        } => {
+            // One iteration finished at `pos`. An empty iteration
+            // cannot make progress: it satisfies the minimum and
+            // the repeat ends here (Pike semantics for empty loops).
+            if pos == *iter_start {
+                return plan_apply_cont(next, hay, pos, steps);
+            }
+            plan_repeat_go(seq, *min, *max, *greedy, *done, hay, pos, steps, next)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_repeat_go(
+    seq: &[PlanItem],
+    min: u32,
+    max: Option<u32>,
+    greedy: bool,
+    done: u32,
+    hay: &[u8],
+    pos: usize,
+    steps: &mut u32,
+    next: &PlanCont,
+) -> Result<Option<usize>, ()> {
+    *steps += 1;
+    // Depth guard: recursion per iteration must stay well inside
+    // the stack; deeper repeats bail to the DFA/Pike path, which
+    // is linear for shapes like `(a+)+$`.
+    if *steps > PLAN_MAX_STEPS || done > 256 {
+        return Err(());
+    }
+    let can_more = max.map_or(true, |m| done < m);
+    let try_more = |steps: &mut u32| -> Result<Option<usize>, ()> {
+        if !can_more {
+            return Ok(None);
+        }
+        let cont = PlanCont::Repeat {
+            seq,
+            min,
+            max,
+            greedy,
+            done: done + 1,
+            iter_start: pos,
+            next,
+        };
+        plan_match_go(seq, 0, hay, pos, steps, &cont)
+    };
+    if greedy {
+        if let Some(end) = try_more(steps)? {
+            return Ok(Some(end));
+        }
+        if done >= min {
+            return plan_apply_cont(next, hay, pos, steps);
+        }
+        Ok(None)
+    } else {
+        if done >= min {
+            if let Some(end) = plan_apply_cont(next, hay, pos, steps)? {
+                return Ok(Some(end));
+            }
+        }
+        try_more(steps)
+    }
+}
+
 fn plan_match_go(
     items: &[PlanItem],
     idx: usize,
     hay: &[u8],
     pos: usize,
     steps: &mut u32,
+    cont: &PlanCont,
 ) -> Result<Option<usize>, ()> {
     *steps += 1;
     if *steps > PLAN_MAX_STEPS {
         return Err(());
     }
     let item = match items.get(idx) {
-        None => return Ok(Some(pos)),
+        None => return plan_apply_cont(cont, hay, pos, steps),
         Some(it) => it,
+    };
+    let rest = PlanCont::Item {
+        items,
+        idx: idx + 1,
+        next: cont,
     };
     match item {
         PlanItem::Lit(lit) => {
             if hay[pos.min(hay.len())..].starts_with(lit) {
-                plan_match_go(items, idx + 1, hay, pos + lit.len(), steps)
+                plan_match_go(items, idx + 1, hay, pos + lit.len(), steps, cont)
             } else {
                 Ok(None)
             }
         }
         PlanItem::Class(c) => {
             if pos < hay.len() && class_has(c, hay[pos]) {
-                plan_match_go(items, idx + 1, hay, pos + 1, steps)
+                plan_match_go(items, idx + 1, hay, pos + 1, steps, cont)
             } else {
                 Ok(None)
             }
         }
         PlanItem::Assert(a) => {
             if assert_ok_at(*a, hay, pos) {
-                plan_match_go(items, idx + 1, hay, pos, steps)
+                plan_match_go(items, idx + 1, hay, pos, steps, cont)
             } else {
                 Ok(None)
             }
@@ -1688,7 +1965,7 @@ fn plan_match_go(
             for branch in branches {
                 if hay[pos.min(hay.len())..].starts_with(branch) {
                     if let Some(end) =
-                        plan_match_go(items, idx + 1, hay, pos + branch.len(), steps)?
+                        plan_match_go(items, idx + 1, hay, pos + branch.len(), steps, cont)?
                     {
                         return Ok(Some(end));
                     }
@@ -1696,77 +1973,153 @@ fn plan_match_go(
             }
             Ok(None)
         }
-        PlanItem::Run {
-            digit,
-            class,
-            neg_class,
-            neg_tables,
+        PlanItem::AltRun(runs) => {
+            for r in runs {
+                if let Some(end) = plan_run_lengths(r, hay, pos, steps, &rest)? {
+                    return Ok(Some(end));
+                }
+            }
+            Ok(None)
+        }
+        PlanItem::SeqRepeat {
+            seq,
             min,
             max,
             greedy,
-        } => {
-            let cap = max.map(|m| m as usize).unwrap_or(usize::MAX);
-            let run = plan_run_len(*digit, class, neg_class, neg_tables, hay, pos, cap);
-            if run < *min as usize {
-                return Ok(None);
-            }
-            let hi = run;
-            let lo = *min as usize;
+        } => plan_repeat_go(seq, *min, *max, *greedy, 0, hay, pos, steps, &rest),
+        PlanItem::Run(r) => {
+            // Deterministic shortcuts only when the continuation is
+            // just the remaining items (no repeat backtracking).
+            let plain_rest = matches!(cont, PlanCont::Done);
             let rest_asserts_only = items[idx + 1..]
                 .iter()
                 .all(|it| matches!(it, PlanItem::Assert(_)));
-            // Greedy run followed by a disjoint, non-empty next
-            // item: only the longest length can succeed.
-            let deterministic = *greedy
+            let deterministic = plain_rest
+                && r.greedy
                 && !rest_asserts_only
                 && match items.get(idx + 1) {
                     Some(next) if !plan_item_can_empty(next) => match plan_item_first(next) {
-                        Some(first) => (0..4).all(|w| class[w] & first[w] == 0),
+                        Some(first) => (0..4).all(|w| r.class[w] & first[w] == 0),
                         None => false,
                     },
                     _ => false,
                 };
-            if idx + 1 == items.len() {
-                // Tail run: preferred length wins outright.
-                return Ok(Some(pos + if *greedy { hi } else { lo }));
-            }
             if deterministic {
-                return plan_match_go(items, idx + 1, hay, pos + hi, steps);
+                let cap = r.max.map(|m| m as usize).unwrap_or(usize::MAX);
+                let run = plan_run_len(
+                    r.digit,
+                    &r.class,
+                    &r.neg_class,
+                    &r.neg_tables,
+                    hay,
+                    pos,
+                    cap,
+                );
+                if run < r.min as usize {
+                    return Ok(None);
+                }
+                return plan_match_go(items, idx + 1, hay, pos + run, steps, cont);
             }
-            if *greedy {
-                let mut len = hi;
-                loop {
-                    *steps += 1;
-                    if *steps > PLAN_MAX_STEPS {
-                        return Err(());
-                    }
-                    if let Some(end) = plan_match_go(items, idx + 1, hay, pos + len, steps)? {
-                        return Ok(Some(end));
-                    }
-                    if len == lo {
+            // Run followed by a literal: only lengths that put the
+            // literal at an occurrence can succeed. Try occurrence
+            // positions (priority order) instead of every length —
+            // `.*status=` would otherwise backtrack byte by byte.
+            if let Some(PlanItem::Lit(lit)) = items.get(idx + 1) {
+                if !lit.is_empty() {
+                    let cap = r.max.map(|m| m as usize).unwrap_or(usize::MAX);
+                    let run = plan_run_len(
+                        r.digit,
+                        &r.class,
+                        &r.neg_class,
+                        &r.neg_tables,
+                        hay,
+                        pos,
+                        cap,
+                    );
+                    if run < r.min as usize {
                         return Ok(None);
                     }
-                    len -= 1;
-                }
-            } else {
-                let mut len = lo;
-                loop {
-                    *steps += 1;
-                    if *steps > PLAN_MAX_STEPS {
-                        return Err(());
+                    let lo = pos + r.min as usize;
+                    let hi = pos + run;
+                    let mut occ: Vec<usize> = Vec::new();
+                    let mut search = lo;
+                    while search <= hi {
+                        match super::find_substring(hay, lit, search) {
+                            Some(i) if i <= hi => {
+                                occ.push(i);
+                                search = i + 1;
+                            }
+                            _ => break,
+                        }
+                        if occ.len() > 4096 {
+                            break;
+                        }
                     }
-                    if let Some(end) = plan_match_go(items, idx + 1, hay, pos + len, steps)? {
-                        return Ok(Some(end));
+                    if r.greedy {
+                        occ.reverse();
                     }
-                    if len == hi {
-                        return Ok(None);
+                    for i in occ {
+                        *steps += 1;
+                        if *steps > PLAN_MAX_STEPS {
+                            return Err(());
+                        }
+                        if let Some(end) = plan_match_go(items, idx + 1, hay, i, steps, cont)? {
+                            return Ok(Some(end));
+                        }
                     }
-                    len += 1;
+                    return Ok(None);
                 }
             }
+            plan_run_lengths(r, hay, pos, steps, &rest)
         }
     }
 }
+
+/// Try run lengths in priority order, applying `cont` at each.
+fn plan_run_lengths(
+    r: &RunSpec,
+    hay: &[u8],
+    pos: usize,
+    steps: &mut u32,
+    cont: &PlanCont,
+) -> Result<Option<usize>, ()> {
+    let cap = r.max.map(|m| m as usize).unwrap_or(usize::MAX);
+    let run = plan_run_len(
+        r.digit,
+        &r.class,
+        &r.neg_class,
+        &r.neg_tables,
+        hay,
+        pos,
+        cap,
+    );
+    if run < r.min as usize {
+        return Ok(None);
+    }
+    let (lo, hi) = (r.min as usize, run);
+    let mut len = if r.greedy { hi } else { lo };
+    loop {
+        *steps += 1;
+        if *steps > PLAN_MAX_STEPS {
+            return Err(());
+        }
+        if let Some(end) = plan_apply_cont(cont, hay, pos + len, steps)? {
+            return Ok(Some(end));
+        }
+        if r.greedy {
+            if len == lo {
+                return Ok(None);
+            }
+            len -= 1;
+        } else {
+            if len == hi {
+                return Ok(None);
+            }
+            len += 1;
+        }
+    }
+}
+
 fn plan_match(items: &[PlanItem], hay: &[u8], start: usize) -> Result<Option<usize>, ()> {
     plan_match_items(items, hay, start)
 }
@@ -1931,6 +2284,16 @@ impl Regex {
     /// Number of non-overlapping matches (empty matches advance by
     /// one byte, as in common regex engines).
     pub fn count(&self, haystack: &[u8]) -> u64 {
+        // Required literal absent: no match anywhere. Cheap when
+        // present (first hit returns immediately); saves a full
+        // candidate scan on no-match shapes like `(foo|bar)+qux`.
+        if !self.required.is_empty()
+            && self.required != self.prefix
+            && !self.required_candidate()
+            && !self.required_present(haystack)
+        {
+            return 0;
+        }
         if !self.alt_literals.is_empty() {
             if let Some(spans) = self.alt_spans(haystack, 0, false) {
                 return spans.len() as u64;
@@ -2064,6 +2427,59 @@ impl Regex {
             }
             return n;
         }
+        if !self.anchored && self.run_prefix_literal().is_some() {
+            // `<run><literal>...` (`(\w+)=(\d+)`): candidates are
+            // literal occurrences shifted back to the run start,
+            // instead of an attempt at every word in the buffer.
+            let (run, lit) = self.run_prefix_literal().unwrap();
+            let mut n = 0u64;
+            let mut pos = 0usize;
+            let mut next_allowed = 0usize;
+            let mut tried: Option<usize> = None;
+            while let Some(i) = super::find_substring(haystack, lit, pos) {
+                let mut cand = i;
+                while cand > next_allowed && class_has(&run.class, haystack[cand - 1]) {
+                    cand -= 1;
+                }
+                if let Some(m) = run.max {
+                    cand = cand.max(i.saturating_sub(m as usize));
+                }
+                if cand < i && tried != Some(cand) {
+                    tried = Some(cand);
+                    if let Some(e) = self.run_anchored(haystack, cand, &mut vm, &mut dfa) {
+                        n += 1;
+                        next_allowed = if e > cand { e } else { e + 1 };
+                    }
+                }
+                pos = i + 1;
+            }
+            return n;
+        }
+        if !self.anchored && self.required.len() >= 2 && self.dot_prefix_plan() {
+            // `.*<required>...`: a match starts at the beginning
+            // of a line containing the required literal. Candidate
+            // per such line instead of a general scan per match.
+            let mut n = 0u64;
+            let mut pos = 0usize;
+            let mut next_allowed = 0usize;
+            let mut tried: Option<usize> = None;
+            while let Some(i) = super::find_substring(haystack, &self.required, pos) {
+                let line_start = haystack[..i]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |j| j + 1);
+                let cand = line_start.max(next_allowed);
+                if tried != Some(cand) && cand <= i {
+                    tried = Some(cand);
+                    if let Some(e) = self.run_anchored(haystack, cand, &mut vm, &mut dfa) {
+                        n += 1;
+                        next_allowed = if e > cand { e } else { e + 1 };
+                    }
+                }
+                pos = i + 1;
+            }
+            return n;
+        }
         if !self.anchored && self.first_candidate {
             // Single candidate pass over rare first bytes.
             let (first, tables) = (self.first.unwrap(), self.first_tables.unwrap());
@@ -2082,6 +2498,33 @@ impl Regex {
                 None => cand + 1,
             });
             return n;
+        }
+        if !self.anchored && matches!(self.plan.as_deref(), Some([PlanItem::SeqRepeat { .. }])) {
+            // Whole pattern is one sequence repeat: jump candidate
+            // to candidate with the SIMD first-byte scan instead of
+            // walking every first-set byte in a dense mask.
+            if let (Some(first), Some(tables)) = (self.first, self.first_tables) {
+                let plan = self.plan.as_deref().unwrap();
+                let mut n = 0u64;
+                let mut pos = 0usize;
+                while let Some(cand) = find_in_set(&first, &tables, haystack, pos) {
+                    match plan_match_items(plan, haystack, cand) {
+                        Ok(Some(e)) => {
+                            n += 1;
+                            pos = if e > cand { e } else { e + 1 };
+                        }
+                        Ok(None) => pos = cand + 1,
+                        Err(()) => match self.run_anchored(haystack, cand, &mut vm, &mut dfa) {
+                            Some(e) => {
+                                n += 1;
+                                pos = if e > cand { e } else { e + 1 };
+                            }
+                            None => pos = cand + 1,
+                        },
+                    }
+                }
+                return n;
+            }
         }
         if !self.anchored && self.plan.as_deref().is_some_and(plan_candidate_safe) {
             if let (Some(first), Some(tables)) = (self.first, self.first_tables) {
@@ -2104,7 +2547,7 @@ impl Regex {
                                 e + 1
                             }
                         }
-                        None => cand + 1,
+                        None => plan_fail_skip(plan, haystack, cand).unwrap_or(cand + 1),
                     }
                 });
                 return n;
@@ -2159,6 +2602,50 @@ impl Regex {
             }
             None => false,
         }
+    }
+
+    /// Plan starts with a greedy `.*` run: matches are line-scoped
+    /// and start at a line beginning (for count candidates).
+    fn dot_prefix_plan(&self) -> bool {
+        matches!(
+            self.plan.as_deref(),
+            Some([PlanItem::Run(r), ..])
+                if r.min == 0 && r.max.is_none() && r.greedy && r.class == dot_class()
+        )
+    }
+
+    /// Plan shaped `<greedy run><literal>...` with the literal's
+    /// first byte disjoint from the run class.
+    fn run_prefix_literal(&self) -> Option<(&RunSpec, &[u8])> {
+        match self.plan.as_deref() {
+            Some([PlanItem::Run(r), PlanItem::Lit(lit), ..])
+                if r.min >= 1
+                    && r.greedy
+                    && !lit.is_empty()
+                    && !class_has(&r.class, lit[0])
+                    && r.class != dot_class() =>
+            {
+                Some((r, lit))
+            }
+            _ => None,
+        }
+    }
+
+    /// Required literal occurs in `haystack`. Short literals go
+    /// through the SIMD first-byte scan (rare byte) instead of a
+    /// substring search, which is slower for 1-3 byte needles.
+    fn required_present(&self, haystack: &[u8]) -> bool {
+        if self.required.len() > 3 {
+            return super::find_substring(haystack, &self.required, 0).is_some();
+        }
+        let mut pos = 0usize;
+        while let Some(i) = super::memchr(self.required[0], haystack, pos) {
+            if haystack[i..].starts_with(&self.required) {
+                return true;
+            }
+            pos = i + 1;
+        }
+        false
     }
 
     fn make_dfa(&self) -> Option<Dfa<'_>> {
@@ -2268,7 +2755,11 @@ impl Regex {
                     if let Some(e) = self.run_anchored(haystack, cand, vm, dfa) {
                         return Some((cand, e));
                     }
-                    pos = cand + 1;
+                    pos = self
+                        .plan
+                        .as_deref()
+                        .and_then(|plan| plan_fail_skip(plan, haystack, cand))
+                        .unwrap_or(cand + 1);
                 }
                 return None;
             }
@@ -3304,6 +3795,15 @@ mod tests {
             r"(?:https?://)?\w+",
             r"(?:ERROR|WARN)+",
             r"[A-Z][a-z]+(?: [A-Z][a-z]+)*",
+            r"(\w+)=(\d+)",
+            r"[A-Z]+|[a-z]+",
+            r"(\d+-?)+",
+            r"(foo|bar|baz)+qux",
+            r".*status=\d+.*",
+            r"(?:ab|cd)+e",
+            r"(?:a?b)+",
+            r"(?:\d+,)*\d+",
+            r"[a-z]+|[0-9]+x",
         ];
         let hays: &[&[u8]] = &[
             b"",
@@ -3326,6 +3826,15 @@ mod tests {
             b"abcdef xabc",
             b"http://example https://x example",
             b"status=2000",
+            b"a=1 bb=22 ccc x=9 status=200 ms=3",
+            b"ABC def GHI jkl 123",
+            b"1-22-333 4- 5--6 789",
+            b"foobar qux foobazqux barfoo",
+            b"line status=200 end\nno match here\nstatus=404 x status=500 y",
+            b"abcdabe cdab e",
+            b"b ab aab ba",
+            b"1,22,333 4, 5",
+            b"abc 123x 456 def",
         ];
         for pat in pats {
             let re = Regex::new(pat).unwrap();
