@@ -1,6 +1,6 @@
 # typedcaps
 
-[![crates.io](https://img.shields.io/crates/v/typedcaps.svg)](https://crates.io/crates/typedcaps) [![docs.rs](https://docs.rs/typedcaps/badge.svg)](https://docs.rs/typedcaps) [![CI](https://github.com/crabbyfiles/typedcaps/actions/workflows/ci.yml/badge.svg)](https://github.com/crabbyfiles/typedcaps/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/typedcaps.svg)](https://crates.io/crates/typedcaps) [![downloads](https://img.shields.io/crates/d/typedcaps.svg)](https://crates.io/crates/typedcaps) [![docs.rs](https://docs.rs/typedcaps/badge.svg)](https://docs.rs/typedcaps) [![CI](https://github.com/crabbyfiles/typedcaps/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/crabbyfiles/typedcaps/actions/workflows/ci.yml) [![license](https://img.shields.io/crates/l/typedcaps.svg)](LICENSE)
 
 **Typed capabilities for Rust: declare what a function needs, prove what it does.**
 
@@ -13,6 +13,10 @@ runtime cost, rustc soundness underneath.
 [dependencies]
 typedcaps = "0.1"
 ```
+
+**Status:** v0.1.1 published on crates.io (2026-12-28), CI green
+(stable + MSRV 1.70 + fmt/clippy + docs), MIT, zero dependencies.
+docs.rs build queued at first publish; badge turns green when it lands.
 
 ## Features
 
@@ -99,6 +103,24 @@ interleavings inside an action, liveness, or model/program fidelity.
 `Confirm` is deliberately non-`Copy`: one user approval authorizes
 exactly one destructive action (see `examples/agent_api.rs`).
 `View<'a, T>`, `ViewStr<'a>` etc. hide `&` at call sites.
+
+## Benchmarks vs Blood and plain Rust
+
+Three-way, identical inputs/outputs, interleaved (full methodology
+and honest losses in [BENCHMARKS.md](BENCHMARKS.md)):
+
+| workload | Blood 0.0.25 | plain Rust | Rust+typedcaps (fast helpers) |
+|---|---|---|---|
+| search 50MB | **46.0ms** | 93.2ms | 46.6ms |
+| tree walk 10k | 34.1ms | 25.7ms | **25.7ms** |
+| JSON 100k | 16.1ms | 20.1ms | **10.2ms** |
+| hash 100MB | 289ms | 283ms | **285ms** |
+| binary (stripped) | **270KB** | 359KB | 359KB |
+
+`typedcaps::fast` ships zero-dependency AVX2/SWAR memchr substring
+search and a buffer-reuse JSON item writer/parser, gated behind the
+same capability tokens. Blood still wins binary size and JSON
+ergonomics (one-line derive vs specialized writer).
 
 ## Zero runtime cost
 
