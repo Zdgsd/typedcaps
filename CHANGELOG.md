@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-28
+
+### Added
+- Named capability tokens in `needs!` (`needs fs: Fs`) so bodies can
+  forward tokens to other `needs` functions.
+- `typedcaps::fast`: zero-dependency AVX2/SWAR memchr substring
+  search and buffer-reuse JSON item writer/parser.
+- BENCHMARKS.md: three-way Blood vs plain Rust vs Rust+typedcaps
+  comparison with methodology.
+
+### Fixed
+- README badges (downloads/license added, CI badge pinned to main)
+  and status section; stale crate-level docs.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added
