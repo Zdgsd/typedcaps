@@ -149,6 +149,14 @@ Timing (`cargo run --release --example bench`, interleaved rounds):
 median ratio caps/plain ≈ 0.91–1.03 across runs on a contended VM —
 no measurable difference; the codegen identity is the real proof.
 
+## Benchmark it yourself
+
+Standard reproducible with/without comparison — search/walk/JSON/hash/
+startup/binary, plain vs typedcaps vs fast, identical outputs verified,
+interleaved rounds, settings matrix (threads/chunk/dataset), JSON+markdown
+reports: see [BENCHMARKING.md](BENCHMARKING.md). Run it on your program
+and report via the Benchmark results issue template.
+
 ## Checker tradeoff: why no syn/proc-macros
 
 | Option | Pros | Cons |
@@ -180,7 +188,8 @@ that is a rustc-driver project, not a macro project.
 cargo test --offline                 # 15 lib + 6 checker + doctests
 ./check_compile_fail.sh              # 3 compile-fail proofs
 cargo run --offline --example agent_api
-cargo run --release --offline --example bench
+cargo run --release --offline --example bench          # standard benchmark suite
+cargo run --release --example bench -- --quick         # smoke run
 cargo run --offline --bin typedcaps-check -- examples/agent_api.rs
 ```
 
