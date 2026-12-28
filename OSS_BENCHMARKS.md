@@ -295,3 +295,49 @@ but cluster on single large file mmap scans (literal count/lines/
 no-match at 50-200MB) where rg's Teddy SIMD + mmap occasionally
 posts a much lower min; our medians there are usually better.
 Quiet-machine rerun needed for a definitive single-file verdict.
+
+---
+
+## Round 4: every operation incl. core (2026-12-28)
+
+In-process interleaved races, identical outputs asserted (hash/RNG
+speed-only, outputs differ by design), min ms headline on the same
+contended VM; medians often 2-10x mins. Extra crates raced:
+csv 1.4.0, fastrand 2.x (fetched; round 3 had them untested).
+
+| operation | best alternative | typedcaps | verdict |
+|---|---|---|---|
+| memchr absent 50MB | memchr crate 1.59 | 1.64 | ~tie |
+| count ERROR in-memory | memmem 5.52, regex 11.1 | **seq 4.65-4.81, par4 2.66** | **WIN** |
+| count `the` in-memory | **memmem 2.27-2.39** | seq 4.35, par4 3.17 | LOSS (Teddy gap) |
+| count lines 50MB | memchr iter 2.05 | count_lines 1.99-2.24 | ~tie |
+| find absent `zzqqx` | memmem 3.62 | **find_substring 2.22** | **WIN** |
+| hash 50MB | foldhash 2.42, fx 5.39, Sip 18.3 | fast_hash 2.47 | ~tie foldhash, WIN fx/sip |
+| hash 32B x1M | **fx 3.44**, foldhash 5.37 | 4.68 | LOSS fx, WIN foldhash |
+| fnv1a 50MB | (serial by definition) | 122-217 | inherent; use fast_hash |
+| JSON serialize item | serde_json 11.3 | **5.49** | **WIN** (specialized) |
+| JSON parse id | serde struct 13.9-14.5 | **1.42-1.44** | **WIN** (field extraction) |
+| JSON escape / clean | serde_json 5.15 / 4.80 | **4.58 / 2.07** | **WIN** |
+| CSV sum col 200k | csv crate 21.0, plain 6.52 | **5.87-6.05** | **WIN** |
+| TOML field sum | toml parse 1.16 | **0.006 scan** | **WIN** (scan, not parse) |
+| HTTP head parse 200k | httparse 24.9-36.4 | **20.7-31.0** | **WIN/tie** (head only) |
+| HTTP header fetch | httparse+find 25.0 | **5.37** | **WIN** |
+| walk 10k count+size | ignore par 13.9, walkdir 32.1 | **par4 7.84**, seq 22.3 | **WIN** |
+| RNG next_u64 x10M | fastrand 11.6 | splitmix 22.7 -> wyrand (this round, re-race owed) | LOSS measured; fix landed |
+| refinement check x10M | manual 14.5-14.9 | 14.7-15.0 | ~tie (zero-cost) |
+| capability-gated call x10M | plain fn 5.86-6.37 | needs Fs,Clock 6.16-6.20 | ~tie (ZST) |
+| verify_model 200k states | hand BFS std HashSet 14.1-19.5 | **12.3** | **WIN** |
+| run_property 100k seeds | manual gen loop 0.186 | **0.172** | **WIN** (proptest not raced: different API/shrink model) |
+| count ERROR file 50MB | read+memmem 48.9 | **par4 7.69, seq 27.5** | **WIN**; rg CLI r2 33.5 |
+| copy 50MB to sink | std io::copy 13.5-31.6 | **copy_stream 14.6** | **WIN/tie**; cat/sendfile CLI still wins (r3) |
+| checker audit | clippy/manual | r2: rg 7470->457 | no direct competitor |
+| glob/varint/multi/prefix | globset/bincode/aho/regex | r3 wins | see COMPETITOR_MATRIX.md |
+
+Together: `tests/integration_all.rs` exercises every public
+operation in one pipeline (capabilities, refinements const+runtime,
+property+shrink, verify proved/counterexample/unknown, Confirm,
+views, all fast helpers incl. round-3 ops) against naive/plain
+equivalents. Remaining honest losses: common-pattern sequential
+search vs memmem Teddy, small-input hash vs fxhash, RNG re-race
+after wyrand, general regex (gap), sendfile copy, server
+throughput (hyper/axum/tokio, needs load gen + quiet box).

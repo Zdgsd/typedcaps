@@ -8,6 +8,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+### Added
+- Round 4 (all operations, incl. core): `fast::find_substring`
+  (memmem equivalent), `fast::count_lines`, `fast::copy_stream`
+  (256KiB stream copy, beats `std::io::copy` to sink);
+  `count_substring` 1-byte patterns dispatch to `count_byte`.
+  Integration test exercising every public operation together
+  (`tests/integration_all.rs`). Core-op races vs fastrand/csv
+  crate/manual equivalents in OSS_BENCHMARKS.md round 4.
+
+### Changed
+- `fast_hash` large-input: eight mum lanes over 128B strides
+  (50MB ~2.5ms, ~tie foldhash; values change again, never stable).
+- `Rng`: wyrand core (was splitmix64), `below` via Lemire
+  multiply-high (sequence changes; seeds reproduce per release).
+- Search: anchor-only scan for common/rare patterns (triple
+  prefilter only mid-rarity anchors), inline candidate verify,
+  streaming reader counts with the whole-buffer kernel.
+  Runtime-detected AVX-512 was measured slower on the benchmark
+  VM; compile-time AVX-512 paths (round 3) remain opt-in.
+- `verify_model`: Fx-style integer hasher, index parent links,
+  capacity reservation (beats hand BFS + std HashSet).
+  `parse_item_id`: memchr scan (~3x). Refinement/RNG/view/Confirm
+  accessors inlined; tokens/refinements measured ~1.0x manual.
 - Competitor matrix round 3 (COMPETITOR_MATRIX.md): every operation
   vs every alternative (memchr/memmem/aho/regex, serde_json, toml,
   httparse, ignore/walkdir, globset, bincode, foldhash/fx/SipHash,

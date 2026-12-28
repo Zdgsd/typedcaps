@@ -250,6 +250,7 @@ macro_rules! refinement {
 
         impl $name {
             /// Checked constructor: `None` if the predicate rejects `v`.
+            #[inline]
             pub fn check(v: $inner) -> Option<Self> {
                 let pred = $pred;
                 if pred(&v) { Some(Self(v)) } else { None }
@@ -263,6 +264,7 @@ macro_rules! refinement {
             }
 
             /// The underlying value.
+            #[inline]
             pub fn get(self) -> $inner {
                 self.0
             }
@@ -321,6 +323,7 @@ macro_rules! refinement_const {
 
         impl $name {
             /// Checked constructor: `None` if the predicate rejects `v`.
+            #[inline]
             pub fn check(v: $inner) -> Option<Self> {
                 Self::check_const(v)
             }
@@ -348,6 +351,7 @@ macro_rules! refinement_const {
             }
 
             /// The underlying value.
+            #[inline]
             pub fn get(self) -> $inner {
                 self.0
             }
@@ -388,30 +392,36 @@ macro_rules! refinement_const {
 // 3. Property tests: deterministic seeds + shrinking
 // ---------------------------------------------------------------------
 
-/// Deterministic PRNG (splitmix64). Same seed ⇒ same input, on every
+/// Deterministic PRNG (wyrand). Same seed ⇒ same input, on every
 /// platform and run, so a reported failing seed reproduces exactly.
 #[derive(Clone, Debug)]
 pub struct Rng(u64);
 
 impl Rng {
+    #[inline]
     pub fn new(seed: u64) -> Self {
         // Avoid the degenerate all-zero state; seed 0 is still valid.
         Rng(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
     }
 
+    #[inline]
     pub fn next_u64(&mut self) -> u64 {
-        let mut z = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        self.0 = z;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        // wyrand: one mum per output (vs splitmix64's two serial
+        // multiplies); deterministic per seed within a release.
+        self.0 = self.0.wrapping_add(0xa0761d6478bd642f);
+        let r = (self.0 as u128).wrapping_mul((self.0 ^ 0xe7037ed1a0b428db) as u128);
+        (r as u64) ^ ((r >> 64) as u64)
     }
 
     /// Uniform-ish value in `0..n` (n must be > 0). Modulo bias is
     /// acceptable for a test-input generator.
+    #[inline]
     pub fn below(&mut self, n: u64) -> u64 {
         debug_assert!(n > 0);
-        self.next_u64() % n
+        // Lemire multiply-high: no division, near-uniform.
+        // (Sequence differs from the old modulo version; seeds still
+        // reproduce exactly within a release.)
+        ((self.next_u64() as u128 * n as u128) >> 64) as u64
     }
 }
 
@@ -778,6 +788,7 @@ pub type ViewBytes<'a> = &'a [u8];
 /// ```ignore
 /// let s = longer("hi", "hello"); // no 'a anywhere
 /// ```
+#[inline]
 pub fn longer<'a>(a: ViewStr<'a>, b: ViewStr<'a>) -> ViewStr<'a> {
     if a.len() >= b.len() {
         a
@@ -787,6 +798,7 @@ pub fn longer<'a>(a: ViewStr<'a>, b: ViewStr<'a>) -> ViewStr<'a> {
 }
 
 /// Example: first element of a slice view, if any.
+#[inline]
 pub fn first<'a, T>(xs: ViewSlice<'a, T>) -> Option<View<'a, T>> {
     xs.first()
 }
@@ -911,48 +923,88 @@ where
     S: Clone + Eq + core::hash::Hash,
     I: Fn(&S) -> bool,
 {
-    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::collections::{HashMap, VecDeque};
+    // Fast non-cryptographic hasher (fast_hash-based): std SipHash
+    // dominates BFS on small states. States stored once in a Vec;
+    // parent links are indices, not cloned states in a second map.
+    #[derive(Default)]
+    struct FastHasher(u64);
+    impl core::hash::Hasher for FastHasher {
+        #[inline]
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        #[inline]
+        fn write(&mut self, bytes: &[u8]) {
+            self.0 = crate::fast::fast_hash(bytes, self.0);
+        }
+        #[inline]
+        fn write_u64(&mut self, n: u64) {
+            // FxHash-style rotate-multiply for integer states.
+            self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517cc1b727220a95);
+        }
+        #[inline]
+        fn write_u32(&mut self, n: u32) {
+            self.write_u64(n as u64);
+        }
+        #[inline]
+        fn write_usize(&mut self, n: usize) {
+            self.write_u64(n as u64);
+        }
+    }
+    type FastBuild = core::hash::BuildHasherDefault<FastHasher>;
     if !invariant(&init) {
         return Verdict::Counterexample {
             path: Vec::new(),
             states: 1,
         };
     }
-    let mut seen: HashSet<S> = HashSet::new();
-    let mut parent: HashMap<S, (S, &'static str)> = HashMap::new();
-    let mut queue: VecDeque<S> = VecDeque::new();
-    seen.insert(init.clone());
-    queue.push_back(init);
-    while let Some(state) = queue.pop_front() {
+    let mut index: HashMap<S, u32, FastBuild> =
+        HashMap::with_capacity_and_hasher(bound.min(1 << 20), FastBuild::default());
+    let mut states: Vec<S> = Vec::new();
+    let mut parent: Vec<(u32, &'static str)> = Vec::new();
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    index.insert(init.clone(), 0);
+    states.push(init);
+    parent.push((0, ""));
+    queue.push_back(0);
+    while let Some(idx) = queue.pop_front() {
+        let state = states[idx as usize].clone();
         for action in actions {
             if let Some(next) = (action.apply)(&state) {
-                if seen.contains(&next) {
+                if index.contains_key(&next) {
                     continue;
                 }
-                if seen.len() >= bound {
-                    return Verdict::Unknown { states: seen.len() };
+                if states.len() >= bound {
+                    return Verdict::Unknown {
+                        states: states.len(),
+                    };
                 }
-                parent.insert(next.clone(), (state.clone(), action.name));
                 if !invariant(&next) {
-                    // Reconstruct shortest path (BFS tree).
                     let mut path = vec![action.name.to_string()];
-                    let mut cur = state.clone();
-                    while let Some((prev, name)) = parent.get(&cur) {
+                    let mut cur = idx;
+                    while cur != 0 {
+                        let (prev, name) = parent[cur as usize];
                         path.push(name.to_string());
-                        cur = prev.clone();
+                        cur = prev;
                     }
                     path.reverse();
                     return Verdict::Counterexample {
                         path,
-                        states: seen.len() + 1,
+                        states: states.len() + 1,
                     };
                 }
-                seen.insert(next.clone());
-                queue.push_back(next);
+                let nidx = states.len() as u32;
+                index.insert(next.clone(), nidx);
+                states.push(next);
+                parent.push((idx, action.name));
+                queue.push_back(nidx);
             }
         }
     }
-    Verdict::Proved { states: seen.len() }
+    Verdict::Proved {
+        states: states.len(),
+    }
 }
 
 /// Declarative verify block:
@@ -1015,10 +1067,12 @@ macro_rules! verify_test {
 #[derive(Debug)]
 pub struct Confirm(());
 impl Confirm {
+    #[inline]
     pub fn grant() -> Self {
         Confirm(())
     }
     /// Consume the token (proof it was spent once).
+    #[inline]
     pub fn spend(self) {}
 }
 

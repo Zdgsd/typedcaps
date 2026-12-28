@@ -140,53 +140,6 @@ fn memchr_swar(needle: u8, haystack: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-/// Index of first occurrence of either byte at/after `from`.
-/// AVX2 where available (case-insensitive literal anchor scan).
-#[inline]
-pub fn memchr2(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if haystack.len().saturating_sub(from) >= 32 && is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 checked; full in-bounds chunks only.
-            return unsafe { memchr2_avx2(a, b, haystack, from) };
-        }
-    }
-    let mut i = from;
-    while i < haystack.len() {
-        if haystack[i] == a || haystack[i] == b {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn memchr2_avx2(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {
-    use core::arch::x86_64::*;
-    let pa = _mm256_set1_epi8(a as i8);
-    let pb = _mm256_set1_epi8(b as i8);
-    let mut i = from;
-    while i + 32 <= haystack.len() {
-        // SAFETY: i+32 <= len.
-        let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i) as *const __m256i) };
-        let eq = _mm256_or_si256(_mm256_cmpeq_epi8(x, pa), _mm256_cmpeq_epi8(x, pb));
-        let mask = _mm256_movemask_epi8(eq) as u32;
-        if mask != 0 {
-            return Some(i + mask.trailing_zeros() as usize);
-        }
-        i += 32;
-    }
-    while i < haystack.len() {
-        if haystack[i] == a || haystack[i] == b {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Approximate byte frequency rank (lower = rarer) for anchor
 /// selection. Uppercase/digits/punctuation are rare in log/text
 /// workloads; common lowercase/space are not.
@@ -197,7 +150,6 @@ pub(crate) fn byte_rarity(b: u8) -> u8 {
         b'w' | b'y' | b'b' | b'v' | b'k' | b'x' | b'j' | b'q' | b'z' => 100,
         b'\n' => 120,
         b'0'..=b'9' => 60,
-        b'T' | b'S' | b'C' | b'A' | b'I' | b'E' | b'R' => 55,
         b'A'..=b'Z' => 40,
         _ => 10,
     }
@@ -316,7 +268,7 @@ fn find_candidate(haystack: &[u8], pattern: &[u8], pos: usize) -> Option<usize> 
     let anchor = (0..pattern.len())
         .min_by_key(|&i| byte_rarity(pattern[i]))
         .unwrap_or(0);
-    if pattern.len() >= 3 && byte_rarity(pattern[anchor]) >= 40 {
+    if pattern.len() >= 3 && (40..100).contains(&byte_rarity(pattern[anchor])) {
         // 3-byte Teddy-lite: rarest adjacent triple, AVX2 shifted
         // compares. `the` in a log full of `path=` needs the third
         // byte to reject nearly every candidate.
@@ -356,6 +308,9 @@ fn find_candidate(haystack: &[u8], pattern: &[u8], pos: usize) -> Option<usize> 
 /// not the far more common `E`/`R`. This is the literal-prefilter
 /// trick ripgrep's kernel uses. Empty pattern counts 0.
 pub fn count_substring(haystack: &[u8], pattern: &[u8]) -> u64 {
+    if pattern.len() == 1 {
+        return count_byte(haystack, pattern[0]);
+    }
     count_substring_range(haystack, pattern, 0, haystack.len()).0
 }
 
@@ -411,7 +366,11 @@ unsafe fn count_range_avx2(
             if cand < pos || cand >= end {
                 continue;
             }
-            if &haystack[cand..cand + pattern.len()] == pattern {
+            if haystack[cand..cand + pattern.len()]
+                .iter()
+                .zip(pattern)
+                .all(|(a, b)| a == b)
+            {
                 if first.is_none() {
                     first = Some(cand);
                 }
@@ -432,7 +391,11 @@ unsafe fn count_range_avx2(
         if cand >= end {
             break;
         }
-        if &haystack[cand..cand + pattern.len()] == pattern {
+        if haystack[cand..cand + pattern.len()]
+            .iter()
+            .zip(pattern)
+            .all(|(a, b)| a == b)
+        {
             if first.is_none() {
                 first = Some(cand);
             }
@@ -491,7 +454,11 @@ unsafe fn count_range_avx512(
             if cand < pos || cand >= end {
                 continue;
             }
-            if &haystack[cand..cand + pattern.len()] == pattern {
+            if haystack[cand..cand + pattern.len()]
+                .iter()
+                .zip(pattern)
+                .all(|(a, b)| a == b)
+            {
                 if first.is_none() {
                     first = Some(cand);
                 }
@@ -511,7 +478,11 @@ unsafe fn count_range_avx512(
         if cand >= end {
             break;
         }
-        if &haystack[cand..cand + pattern.len()] == pattern {
+        if haystack[cand..cand + pattern.len()]
+            .iter()
+            .zip(pattern)
+            .all(|(a, b)| a == b)
+        {
             if first.is_none() {
                 first = Some(cand);
             }
@@ -543,20 +514,21 @@ fn count_substring_range(
             let anchor = (0..pattern.len())
                 .min_by_key(|&i| byte_rarity(pattern[i]))
                 .unwrap_or(0);
-            let (mode, off) = if pattern.len() >= 3 && byte_rarity(pattern[anchor]) >= 40 {
-                let tri = (0..pattern.len() - 2)
-                    .min_by_key(|&i| {
-                        byte_rarity(pattern[i]) as u16
-                            + byte_rarity(pattern[i + 1]) as u16
-                            + byte_rarity(pattern[i + 2]) as u16
-                    })
-                    .unwrap_or(0);
-                (2u8, tri)
-            } else if pattern.len() == 2 && byte_rarity(pattern[anchor]) >= 40 {
-                (1u8, 0usize)
-            } else {
-                (0u8, anchor)
-            };
+            let (mode, off) =
+                if pattern.len() >= 3 && (40..100).contains(&byte_rarity(pattern[anchor])) {
+                    let tri = (0..pattern.len() - 2)
+                        .min_by_key(|&i| {
+                            byte_rarity(pattern[i]) as u16
+                                + byte_rarity(pattern[i + 1]) as u16
+                                + byte_rarity(pattern[i + 2]) as u16
+                        })
+                        .unwrap_or(0);
+                    (2u8, tri)
+                } else if pattern.len() == 2 && byte_rarity(pattern[anchor]) >= 40 {
+                    (1u8, 0usize)
+                } else {
+                    (0u8, anchor)
+                };
             // SAFETY: compile-time avx512bw (see memchr).
             return unsafe {
                 count_range_avx512(haystack, pattern, range_start, range_end, mode, off)
@@ -569,20 +541,21 @@ fn count_substring_range(
             let anchor = (0..pattern.len())
                 .min_by_key(|&i| byte_rarity(pattern[i]))
                 .unwrap_or(0);
-            let (mode, off) = if pattern.len() >= 3 && byte_rarity(pattern[anchor]) >= 40 {
-                let tri = (0..pattern.len() - 2)
-                    .min_by_key(|&i| {
-                        byte_rarity(pattern[i]) as u16
-                            + byte_rarity(pattern[i + 1]) as u16
-                            + byte_rarity(pattern[i + 2]) as u16
-                    })
-                    .unwrap_or(0);
-                (2u8, tri)
-            } else if pattern.len() == 2 && byte_rarity(pattern[anchor]) >= 40 {
-                (1u8, 0usize)
-            } else {
-                (0u8, anchor)
-            };
+            let (mode, off) =
+                if pattern.len() >= 3 && (40..100).contains(&byte_rarity(pattern[anchor])) {
+                    let tri = (0..pattern.len() - 2)
+                        .min_by_key(|&i| {
+                            byte_rarity(pattern[i]) as u16
+                                + byte_rarity(pattern[i + 1]) as u16
+                                + byte_rarity(pattern[i + 2]) as u16
+                        })
+                        .unwrap_or(0);
+                    (2u8, tri)
+                } else if pattern.len() == 2 && byte_rarity(pattern[anchor]) >= 40 {
+                    (1u8, 0usize)
+                } else {
+                    (0u8, anchor)
+                };
             // SAFETY: AVX2 runtime-checked above.
             return unsafe {
                 count_range_avx2(haystack, pattern, range_start, range_end, mode, off)
@@ -605,7 +578,11 @@ fn count_substring_range(
             pos = cand + 1;
             continue;
         }
-        if &haystack[cand..cand + pattern.len()] == pattern {
+        if haystack[cand..cand + pattern.len()]
+            .iter()
+            .zip(pattern)
+            .all(|(a, b)| a == b)
+        {
             if first.is_none() {
                 first = Some(cand);
             }
@@ -695,6 +672,17 @@ pub fn count_substring_reader<R: std::io::Read>(
     if pattern.is_empty() {
         return Ok(0);
     }
+    if pattern.len() == 1 {
+        let mut buf = vec![0u8; chunk_size.max(1)];
+        let mut total = 0u64;
+        loop {
+            let read = reader.read(&mut buf)?;
+            if read == 0 {
+                return Ok(total);
+            }
+            total += count_byte(&buf[..read], pattern[0]);
+        }
+    }
     let chunk_size = chunk_size.max(pattern.len());
     let mut buf: Vec<u8> = Vec::with_capacity(chunk_size + pattern.len());
     let mut chunk = vec![0u8; chunk_size];
@@ -705,26 +693,21 @@ pub fn count_substring_reader<R: std::io::Read>(
         if !eof {
             buf.extend_from_slice(&chunk[..read]);
         }
-        // Greedy non-overlapping scan. A match fully inside `buf` is
-        // definite; only the last `pattern.len()-1` bytes can hold a
-        // match that future bytes might complete, so carry those.
-        let mut pos = 0usize;
-        while let Some(hit) = find_candidate(&buf, pattern, pos) {
-            if hit + pattern.len() > buf.len() {
-                break; // possible partial match at the tail
-            }
-            if &buf[hit..hit + pattern.len()] == pattern {
-                total += 1;
-                pos = hit + pattern.len();
-            } else {
-                pos = hit + 1;
-            }
-        }
+        // Matches starting before `limit` are fully inside buf and
+        // definite; count them with the whole-buffer kernel, then
+        // carry only the tail that could start a spanning match.
+        let limit = if eof {
+            buf.len()
+        } else {
+            buf.len().saturating_sub(pattern.len() - 1)
+        };
+        let (n, _, last_end) = count_substring_range(&buf, pattern, 0, limit);
+        total += n;
         if eof {
             return Ok(total);
         }
-        let keep_from = pos.max(buf.len().saturating_sub(pattern.len() - 1));
-        buf.drain(..keep_from);
+        let drain = last_end.max(limit.min(buf.len()));
+        buf.drain(..drain.min(buf.len()));
     }
 }
 
@@ -877,22 +860,47 @@ pub fn fast_hash(data: &[u8], seed: u64) -> u64 {
         let b = read64(&data[8..]) ^ read64(&data[len - 8..]);
         return mum(a ^ h, b ^ P);
     }
-    // Four independent lanes over 64-byte strides break the serial
-    // mum dependency chain (foldhash/ahash territory).
-    let (mut h0, mut h1, mut h2, mut h3) = (h, h ^ P, h.rotate_left(17), h.rotate_left(41) ^ P);
-    let mut chunks = data.chunks_exact(64);
+    // Eight independent lanes over 128-byte strides break the
+    // serial mum dependency chain (foldhash territory).
+    const Q: u64 = 0xe7037ed1a0b428db;
+    let mut lanes = [
+        h,
+        h ^ P,
+        h.rotate_left(17),
+        h.rotate_left(41) ^ P,
+        h.rotate_left(23) ^ Q,
+        h.wrapping_add(Q),
+        h.rotate_left(47),
+        h.wrapping_add(P.rotate_left(7)),
+    ];
+    let mut chunks = data.chunks_exact(128);
     for c in &mut chunks {
-        h0 = mum(read64(c) ^ h0, read64(&c[8..]) ^ P);
-        h1 = mum(read64(&c[16..]) ^ h1, read64(&c[24..]) ^ P);
-        h2 = mum(read64(&c[32..]) ^ h2, read64(&c[40..]) ^ P);
-        h3 = mum(read64(&c[48..]) ^ h3, read64(&c[56..]) ^ P);
+        for k in 0..8 {
+            lanes[k] = mum(
+                read64(&c[16 * k..]) ^ lanes[k],
+                read64(&c[16 * k + 8..]) ^ if k % 2 == 0 { P } else { Q },
+            );
+        }
     }
-    h = mum(h0 ^ h2, h1 ^ h3);
+    h = mum(lanes[0], lanes[1])
+        ^ mum(lanes[2], lanes[3])
+        ^ mum(lanes[4], lanes[5])
+        ^ mum(lanes[6], lanes[7])
+        ^ seed.wrapping_mul(Q);
     let rem = chunks.remainder();
-    if !rem.is_empty() {
+    // Tail in parallel mum lanes (not serial), covering every byte.
+    let mut tail = rem.chunks_exact(16);
+    for (lane, c) in (&mut tail).enumerate() {
+        h ^= mum(
+            read64(c) ^ (lane as u64).wrapping_mul(P),
+            read64(&c[8..]) ^ Q,
+        );
+    }
+    let r = tail.remainder();
+    if !r.is_empty() {
         let a = read64(&data[len - 16..]);
         let b = read64(&data[len - 8..]);
-        h = mum(a ^ h, b ^ P);
+        h ^= mum(a ^ P, b ^ Q ^ len as u64);
     }
     mum(h, P)
 }
@@ -1043,7 +1051,15 @@ fn push_u64(buf: &mut String, mut v: u64) {
 /// Parse the `"id":` value out of an item JSON object without
 /// allocating. Returns `None` if absent/malformed.
 pub fn parse_item_id(s: &str) -> Option<u64> {
-    let start = s.find("\"id\":")? + 5;
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+    let start = loop {
+        let hit = memchr(b'"', bytes, pos)?;
+        if bytes[hit..].starts_with(b"\"id\":") {
+            break hit + 5;
+        }
+        pos = hit + 1;
+    };
     let mut v: u64 = 0;
     let mut any = false;
     for &b in &s.as_bytes()[start..] {
@@ -1807,4 +1823,112 @@ mod tests3 {
         );
         assert_eq!(count_prefix_digits(b"", b"status="), 0);
     }
+}
+
+/// First index of `pattern` in `haystack` at/after `from`
+/// (memmem equivalent). Empty pattern matches at `from` if in range.
+///
+/// ```
+/// assert_eq!(typedcaps::fast::find_substring(b"xxERRORyy", b"ERROR", 0), Some(2));
+/// assert_eq!(typedcaps::fast::find_substring(b"xx", b"ERROR", 0), None);
+/// ```
+pub fn find_substring(haystack: &[u8], pattern: &[u8], from: usize) -> Option<usize> {
+    if pattern.is_empty() {
+        return (from <= haystack.len()).then_some(from);
+    }
+    if pattern.len() == 1 {
+        return memchr(pattern[0], haystack, from);
+    }
+    let mut pos = from;
+    while pos + pattern.len() <= haystack.len() {
+        let cand = find_candidate(haystack, pattern, pos)?;
+        if cand + pattern.len() > haystack.len() {
+            return None;
+        }
+        if haystack[cand..cand + pattern.len()]
+            .iter()
+            .zip(pattern)
+            .all(|(a, b)| a == b)
+        {
+            return Some(cand);
+        }
+        pos = cand + 1;
+    }
+    None
+}
+
+/// Number of `\n` bytes (line count for newline-terminated text).
+#[inline]
+pub fn count_lines(haystack: &[u8]) -> u64 {
+    count_byte(haystack, b'\n')
+}
+
+/// Stream-copy all bytes from `reader` to `writer` with a 256KiB
+/// buffer (vs `std::io::copy`'s small default buffer for generic
+/// readers/writers). Returns bytes copied. This is the `cat` kernel.
+///
+/// ```
+/// let mut out = Vec::new();
+/// let n = typedcaps::fast::copy_stream(&b"hello"[..], &mut out).unwrap();
+/// assert_eq!((n, &out[..]), (5, &b"hello"[..]));
+/// ```
+pub fn copy_stream<R: std::io::Read, W: std::io::Write>(
+    mut reader: R,
+    mut writer: W,
+) -> std::io::Result<u64> {
+    let mut buf = vec![0u8; 256 << 10];
+    let mut total = 0u64;
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            writer.flush()?;
+            return Ok(total);
+        }
+        writer.write_all(&buf[..read])?;
+        total += read as u64;
+    }
+}
+
+pub fn memchr2(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if haystack.len().saturating_sub(from) >= 32 && is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked; full in-bounds chunks only.
+            return unsafe { memchr2_avx2(a, b, haystack, from) };
+        }
+    }
+    let mut i = from;
+    while i < haystack.len() {
+        if haystack[i] == a || haystack[i] == b {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn memchr2_avx2(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let pa = _mm256_set1_epi8(a as i8);
+    let pb = _mm256_set1_epi8(b as i8);
+    let mut i = from;
+    while i + 32 <= haystack.len() {
+        // SAFETY: i+32 <= len.
+        let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i) as *const __m256i) };
+        let eq = _mm256_or_si256(_mm256_cmpeq_epi8(x, pa), _mm256_cmpeq_epi8(x, pb));
+        let mask = _mm256_movemask_epi8(eq) as u32;
+        if mask != 0 {
+            return Some(i + mask.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    while i < haystack.len() {
+        if haystack[i] == a || haystack[i] == b {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }

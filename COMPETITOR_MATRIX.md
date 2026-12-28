@@ -34,7 +34,7 @@ source; Blood 0.0.25.
 | JSON serialize item | serde_json, simd-json, json crate | **5.5** | serde_json reuse 6.1-11.8 | **WIN** (specialized writer) |
 | JSON parse field | serde_json struct/Value, simd-json | **3.2-4.9** | serde struct 14.4-17.6 | **WIN** (field extraction, not full parse) |
 | JSON string escape | serde_json | 4.6-5.5 | **serde_json 4.3-4.8** | ~tie / slight LOSS |
-| CSV sum column | csv crate, polars, plain | **5.9** | plain quote-aware 32.2 | WIN vs plain; csv/polars **untested** (not in offline cache) |
+| CSV sum column | csv crate, polars, plain | **5.9** | csv crate 21.0 (r4), plain 6.5 | **WIN** vs csv/plain; polars untested |
 | TOML field sum | toml, taplo | **0.006 scan** | toml full parse 0.81-0.86 | WIN (scan, not full parse); taplo untested |
 | HTTP head parse | httparse, hyper, axum, tokio | **20.9** (after single-scan rewrite) | httparse 20.5-26.7 | **WIN/tie** head-only; server throughput **untested** (needs load gen + quiet box) |
 | hash 50MB | foldhash, ahash, fxhash, xxhash, SipHash | 2.96 (was 19.6) | **foldhash 2.26-2.34**, fx 5.3, sip 18 | LOSS to foldhash, WIN vs fx/sip; ahash/xxhash untested (not cached) |
@@ -95,3 +95,13 @@ source. ag/ack are grep-class tools; grep + rg bracket them.
 6. JSON string escape ~tie with serde_json; full JSON/TOML/CSV
    parse (vs field extraction/scan) not attempted — different job,
    claimed only as such.
+
+## Round 4 additions
+
+Core operations raced (OSS_BENCHMARKS.md round 4): capability
+tokens and refinements ~1.0x manual/plain (zero-cost confirmed),
+verify_model beats hand BFS, run_property beats manual gen loop,
+find_substring/count_lines/copy_stream added (wins/ties above),
+fast_hash 8-lane ~ties foldhash large, Rng switched to wyrand
+after losing to fastrand (re-race owed). Integration test covers
+every public operation together.
