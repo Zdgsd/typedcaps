@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Teddy prefilter (nibble-shuffle, up to 8 patterns) for
+  multi-literal and case-insensitive search; whole-buffer AVX2
+  span scans with 128-byte unroll + prefetch; single-file search
+  work-stealing chunks, line-offset counting only when needed,
+  mmap sequential/will-need advice; context ranges anchored at
+  matched lines. Targeted matrix reruns win the previously
+  flipping single-file cases (see OSS_BENCHMARKS.md round 5).
 ### Added
 - Round 4 (all operations, incl. core): `fast::find_substring`
   (memmem equivalent), `fast::count_lines`, `fast::copy_stream`

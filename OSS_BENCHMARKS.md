@@ -341,3 +341,57 @@ equivalents. Remaining honest losses: common-pattern sequential
 search vs memmem Teddy, small-input hash vs fxhash, RNG re-race
 after wyrand, general regex (gap), sendfile copy, server
 throughput (hyper/axum/tokio, needs load gen + quiet box).
+
+## Round 5: Teddy prefilter + single-file mmap tuning
+
+Target: the single large-file losses above. Changes, zero deps,
+MSRV 1.70 preserved (AVX2 runtime-detected; AVX-512 stays
+compile-time `target_feature` only):
+
+- Proper Teddy prefilter (nibble-shuffle tables, up to 8 patterns
+  in one pass) for multi-literal alternation and case-insensitive
+  literal search — the two cases shifted-compare cannot express.
+  Single-pattern case-sensitive search keeps shifted-compare
+  triple/rarest-byte anchor (fewer ops than Teddy for one pattern).
+- Whole-buffer span scans (`find_literal_spans` /
+  `find_multi_literal_spans`): 128-byte unrolled AVX2 blocks,
+  software prefetch, candidate-bit iteration, masked-u64 verify.
+  No per-candidate memchr re-entry for lines/count-lines/word/ci.
+- `count_substring` AVX2 kernel: same 128-byte unroll + prefetch.
+- Single-file parallel search: 4x-threads newline-aligned chunks
+  with work stealing; serial whole-file newline counting for line
+  offsets now only when line numbers/context actually need it
+  (it previously taxed every count mode).
+- mmap: metadata-first (no head read), `MADV_SEQUENTIAL` +
+  `MADV_WILLNEED` advice.
+- Context output: merged ranges anchored at matched lines instead
+  of a full-file sequential line pass + hash set; no-context line
+  output emits directly with pre-reserved buffer.
+
+Targeted reruns (11 interleaved rounds each, identical output in
+every case, spawn included, system rg 14.1.0). The VM was heavily
+contended during these runs (rg 5MB count min swung 6-95ms across
+the session), so absolute times are inflated and ratios are
+indicative; mins shown rg -> tgrep:
+
+| case | rg min/med | tgrep min/med | ratio min |
+|---|---|---|---|
+| literal count-matches 50MB | 124.5/256.0 | 23.5/80.5 | 5.29x |
+| literal count-matches 200MB | 1092.7/1602.7 | 201.6/334.9 | 5.42x |
+| literal lines -n 50MB | 206.4/529.7 | 184.2/432.6 | 1.12x |
+| literal -c lines 50MB | 109.9/190.1 | 31.0/119.4 | 3.54x |
+| no-match -c 50MB | 78.0/171.9 | 22.5/99.3 | 3.47x |
+| common 'the' count-matches 50MB | 404.9/994.2 | 94.5/123.9 | 4.29x |
+| regex ERROR\|WARN count-matches | 304.3/399.8 | 97.0/106.4 | 3.14x |
+| case-insensitive -i error count | 1920.0/4472.2 | 109.2/202.0 | 17.58x |
+| whole-word -w ERROR count | 205.0/299.6 | 27.6/85.4 | 7.43x |
+| context -C2 WARN 5MB | 110.2/225.8 | 68.8/180.8 | 1.60x |
+| binary explicit -c 50MB | 1095.6/1510.5 | 193.0/294.8 | 5.68x |
+
+Honest caveats: case-insensitive is ASCII folding vs rg Unicode
+(not like-for-like); lines -n is the closest case (output-bound,
+~8MB captured) and flipped in one earlier run (0.98x min, median
+win); a quiet-machine full 28-case rerun is still owed before
+claiming parity in all conditions. Known gaps unchanged: no
+lookaround/backreferences/PCRE2, ASCII-only classes, no
+multiline/transcoding, fewer flags/types than rg.
