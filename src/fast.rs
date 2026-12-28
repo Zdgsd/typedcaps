@@ -185,9 +185,15 @@ mod tests {
             state
         };
         for len in [0usize, 1, 7, 8, 9, 63, 64, 65, 1000, 100_003] {
-            let hay: Vec<u8> = (0..len).map(|_| b"ERRORxyz "[(rnd() % 9) as usize]).collect();
+            let hay: Vec<u8> = (0..len)
+                .map(|_| b"ERRORxyz "[(rnd() % 9) as usize])
+                .collect();
             for pat in [&b"ERROR"[..], b"E", b"xyz", b"notpresent", b""] {
-                assert_eq!(count_substring(&hay, pat), naive_count(&hay, pat), "len={len} pat={pat:?}");
+                assert_eq!(
+                    count_substring(&hay, pat),
+                    naive_count(&hay, pat),
+                    "len={len} pat={pat:?}"
+                );
             }
         }
         assert_eq!(count_substring(b"ERRORERROR", b"ERROR"), 2);
