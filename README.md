@@ -16,7 +16,7 @@ typedcaps = "0.1"
 
 **Status:** v0.1.1 published on crates.io (2026-12-28), CI green
 (stable + MSRV 1.70 + fmt/clippy + docs), MIT, zero dependencies.
-docs.rs build queued at first publish; badge turns green when it lands.
+Docs live at https://docs.rs/typedcaps.
 
 ## Features
 
