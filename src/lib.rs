@@ -82,27 +82,33 @@ macro_rules! capability {
 
 capability!(
     /// Capability: filesystem access.
-    Fs, __provide_fs
+    Fs,
+    __provide_fs
 );
 capability!(
     /// Capability: reading the wall clock / timers.
-    Clock, __provide_clock
+    Clock,
+    __provide_clock
 );
 capability!(
     /// Capability: host/OS interaction (process, hostname, ...).
-    Host, __provide_host
+    Host,
+    __provide_host
 );
 capability!(
     /// Capability: network access.
-    Net, __provide_net
+    Net,
+    __provide_net
 );
 capability!(
     /// Capability: reading environment variables / arguments.
-    Env, __provide_env
+    Env,
+    __provide_env
 );
 capability!(
     /// Capability: executing external processes.
-    Exec, __provide_exec
+    Exec,
+    __provide_exec
 );
 
 // Tokens are zero-sized: passing them costs nothing at runtime.
@@ -485,7 +491,11 @@ impl Gen for bool {
 }
 impl Shrink for bool {
     fn shrink_candidates(&self) -> Vec<Self> {
-        if *self { vec![false] } else { Vec::new() }
+        if *self {
+            vec![false]
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -497,7 +507,11 @@ impl Gen for char {
 }
 impl Shrink for char {
     fn shrink_candidates(&self) -> Vec<Self> {
-        if *self == 'a' { Vec::new() } else { vec!['a'] }
+        if *self == 'a' {
+            Vec::new()
+        } else {
+            vec!['a']
+        }
     }
 }
 
@@ -570,7 +584,11 @@ gen_shrink_tuple!(A, B, C, D);
 // itself is generic over any Gen+Shrink input type).
 impl<A: Shrink + Clone> Shrink for (A,) {
     fn shrink_candidates(&self) -> Vec<Self> {
-        self.0.shrink_candidates().into_iter().map(|a| (a,)).collect()
+        self.0
+            .shrink_candidates()
+            .into_iter()
+            .map(|a| (a,))
+            .collect()
     }
 }
 impl<A: Shrink + Clone, B: Shrink + Clone> Shrink for (A, B) {
@@ -598,12 +616,18 @@ impl<A: Shrink + Clone, B: Shrink + Clone, C: Shrink + Clone> Shrink for (A, B, 
             .into_iter()
             .map(|a| (a, self.1.clone(), self.2.clone()))
             .collect();
-        out.extend(self.1.shrink_candidates().into_iter().map(|b| {
-            (self.0.clone(), b, self.2.clone())
-        }));
-        out.extend(self.2.shrink_candidates().into_iter().map(|c| {
-            (self.0.clone(), self.1.clone(), c)
-        }));
+        out.extend(
+            self.1
+                .shrink_candidates()
+                .into_iter()
+                .map(|b| (self.0.clone(), b, self.2.clone())),
+        );
+        out.extend(
+            self.2
+                .shrink_candidates()
+                .into_iter()
+                .map(|c| (self.0.clone(), self.1.clone(), c)),
+        );
         out
     }
 }
@@ -755,7 +779,11 @@ pub type ViewBytes<'a> = &'a [u8];
 /// let s = longer("hi", "hello"); // no 'a anywhere
 /// ```
 pub fn longer<'a>(a: ViewStr<'a>, b: ViewStr<'a>) -> ViewStr<'a> {
-    if a.len() >= b.len() { a } else { b }
+    if a.len() >= b.len() {
+        a
+    } else {
+        b
+    }
 }
 
 /// Example: first element of a slice view, if any.
@@ -780,7 +808,9 @@ mod tests {
 
     // pub variants of the macros must also expand.
     refinement!(pub TestMonth, u8, |v| (1..=12).contains(v));
-    const fn test_percent_ok(v: &u8) -> bool { *v <= 100 }
+    const fn test_percent_ok(v: &u8) -> bool {
+        *v <= 100
+    }
     refinement_const!(pub TestPercent, u8, test_percent_ok);
     needs! {
         pub fn test_needs_pub(x: u8) needs Fs, Clock -> u8 { x }
@@ -818,8 +848,8 @@ mod tests {
     #[test]
     fn shrinker_finds_threshold() {
         // x < 10 fails for x >= 10; smallest failing input is 10.
-        let failure = run_property::<(u64,), _>(100, |(x,)| x < 10)
-            .expect_err("property should fail");
+        let failure =
+            run_property::<(u64,), _>(100, |(x,)| x < 10).expect_err("property should fail");
         assert_eq!(failure.shrunk, (10,));
     }
 }
@@ -849,7 +879,9 @@ impl core::fmt::Display for Verdict {
                 f,
                 "COUNTEREXAMPLE shortest path ({} actions) init{} ({states} states explored)",
                 path.len(),
-                path.iter().map(|a| format!(" --{a}-->")).collect::<String>()
+                path.iter()
+                    .map(|a| format!(" --{a}-->"))
+                    .collect::<String>()
             ),
             Verdict::Unknown { states } => {
                 write!(f, "UNKNOWN bound exceeded after {states} states")
@@ -873,19 +905,17 @@ pub struct Action<S> {
 /// within `bound`. Does not prove: undeclared actions, interleavings
 /// inside an action, liveness, or model/program fidelity. State must
 /// be `Eq + Hash + Clone`; data-heavy state explodes combinatorially.
-pub fn verify_model<S, I>(
-    init: S,
-    actions: &[Action<S>],
-    invariant: I,
-    bound: usize,
-) -> Verdict
+pub fn verify_model<S, I>(init: S, actions: &[Action<S>], invariant: I, bound: usize) -> Verdict
 where
     S: Clone + Eq + core::hash::Hash,
     I: Fn(&S) -> bool,
 {
     use std::collections::{HashMap, HashSet, VecDeque};
     if !invariant(&init) {
-        return Verdict::Counterexample { path: Vec::new(), states: 1 };
+        return Verdict::Counterexample {
+            path: Vec::new(),
+            states: 1,
+        };
     }
     let mut seen: HashSet<S> = HashSet::new();
     let mut parent: HashMap<S, (S, &'static str)> = HashMap::new();
@@ -911,7 +941,10 @@ where
                         cur = prev.clone();
                     }
                     path.reverse();
-                    return Verdict::Counterexample { path, states: seen.len() + 1 };
+                    return Verdict::Counterexample {
+                        path,
+                        states: seen.len() + 1,
+                    };
                 }
                 seen.insert(next.clone());
                 queue.push_back(next);
