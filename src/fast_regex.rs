@@ -2045,9 +2045,9 @@ fn plan_match_go(
                     let mut search = lo;
                     while search <= hi {
                         match super::find_substring(hay, lit, search) {
-                            Some(i) if i <= hi => {
-                                occ.push(i);
-                                search = i + 1;
+                            Some(rel) if rel <= hi => {
+                                occ.push(rel);
+                                search = rel + 1;
                             }
                             _ => break,
                         }
@@ -2460,23 +2460,54 @@ impl Regex {
             // of a line containing the required literal. Candidate
             // per such line instead of a general scan per match.
             let mut n = 0u64;
-            let mut pos = 0usize;
             let mut next_allowed = 0usize;
             let mut tried: Option<usize> = None;
-            while let Some(i) = super::find_substring(haystack, &self.required, pos) {
-                let line_start = haystack[..i]
-                    .iter()
-                    .rposition(|&b| b == b'\n')
-                    .map_or(0, |j| j + 1);
-                let cand = line_start.max(next_allowed);
-                if tried != Some(cand) && cand <= i {
-                    tried = Some(cand);
-                    if let Some(e) = self.run_anchored(haystack, cand, &mut vm, &mut dfa) {
-                        n += 1;
-                        next_allowed = if e > cand { e } else { e + 1 };
+            // One streaming pass over required-literal occurrences
+            // instead of a substring search restart per line.
+            let streamed = super::for_each_literal_span(
+                haystack,
+                &self.required,
+                false,
+                false,
+                &mut |i, _| {
+                    // Occurrence inside an already-matched span
+                    // (e.g. `ms=` after `status=` on the same
+                    // line): no new candidate from it.
+                    if i < next_allowed {
+                        return true;
                     }
+                    let line_start = haystack[..i]
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                        .map_or(0, |j| j + 1);
+                    let cand = line_start.max(next_allowed);
+                    if tried != Some(cand) && cand <= i {
+                        tried = Some(cand);
+                        if let Some(e) = self.run_anchored(haystack, cand, &mut vm, &mut dfa) {
+                            n += 1;
+                            next_allowed = if e > cand { e } else { e + 1 };
+                        }
+                    }
+                    true
+                },
+            );
+            if streamed.is_none() {
+                let mut pos = 0usize;
+                while let Some(i) = super::find_substring(haystack, &self.required, pos) {
+                    let line_start = haystack[..i]
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                        .map_or(0, |j| j + 1);
+                    let cand = line_start.max(next_allowed);
+                    if tried != Some(cand) && cand <= i {
+                        tried = Some(cand);
+                        if let Some(e) = self.run_anchored(haystack, cand, &mut vm, &mut dfa) {
+                            n += 1;
+                            next_allowed = if e > cand { e } else { e + 1 };
+                        }
+                    }
+                    pos = i + 1;
                 }
-                pos = i + 1;
             }
             return n;
         }
@@ -2631,21 +2662,13 @@ impl Regex {
         }
     }
 
-    /// Required literal occurs in `haystack`. Short literals go
-    /// through the SIMD first-byte scan (rare byte) instead of a
-    /// substring search, which is slower for 1-3 byte needles.
+    /// Required literal occurs in `haystack`.
     fn required_present(&self, haystack: &[u8]) -> bool {
-        if self.required.len() > 3 {
-            return super::find_substring(haystack, &self.required, 0).is_some();
-        }
-        let mut pos = 0usize;
-        while let Some(i) = super::memchr(self.required[0], haystack, pos) {
-            if haystack[i..].starts_with(&self.required) {
-                return true;
-            }
-            pos = i + 1;
-        }
-        false
+        // Search by the literal's rarest pair/triple via
+        // find_substring, not its first byte: `qux` first-byte
+        // memchr restarts on every `q` in "request"/"query",
+        // while the `ux` pair is one absent scan.
+        super::find_substring(haystack, &self.required, 0).is_some()
     }
 
     fn make_dfa(&self) -> Option<Dfa<'_>> {

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `fast` literal search: shared rarest-pair/triple prefilter
+  for span/count/find scans (absent-literal patterns like
+  `zzqqx\d+` and `(foo|bar|baz)+qux` no longer pay triple
+  shifted compares or first-byte memchr restarts), precomputed
+  candidate verification, unrolled pair/triple absent scans,
+  and streaming required-literal candidates for `.*<literal>`
+  counts. Round 10 numbers in COMPETITOR_MATRIX.md.
+
 ## [0.1.3] - 2026-12-28
 
 ### Added

@@ -79,7 +79,7 @@ unsafe fn memchr_avx2(needle: u8, haystack: &[u8], from: usize) -> Option<usize>
                 unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + off) as *const __m256i) };
             masks[k] = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, pat)) as u32;
         }
-        if masks.iter().any(|&m| m != 0) {
+        if masks[0] | masks[1] | masks[2] | masks[3] != 0 {
             for (k, &m) in masks.iter().enumerate() {
                 if m != 0 {
                     return Some(i + k * 32 + m.trailing_zeros() as usize);
@@ -159,6 +159,89 @@ pub(crate) fn byte_rarity(b: u8) -> u8 {
     }
 }
 
+/// Prefilter for a literal scan: `(mode, off)` where mode 0 checks
+/// the single byte at `off`, mode 1 the adjacent pair at `off`,
+/// mode 2 the adjacent triple at `off`. The pair is anchored on
+/// the pattern's rarest byte plus its rarer neighbour (`qux`
+/// checks `ux`, `zzqqx` checks `qx`): a single rare byte still
+/// hits often enough in real text (`x` in `carol_x`, `q` in
+/// `request`) that candidate verifies — or worse, memchr
+/// restarts — dominate, while the pair rejects nearly
+/// every false candidate in the mask itself for one extra
+/// load/compare per 32 bytes. Only uncommon punctuation anchors
+/// scan single-byte; all-common-letter patterns (`the`) need the
+/// triple because even their rarest pair is frequent.
+pub(crate) fn literal_prefilter(pat: &[u8]) -> (u8, usize) {
+    if pat.len() == 1 {
+        return (0, 0);
+    }
+    // Rarest byte; ties broken by rarer neighbour.
+    let neighbour_rarity = |i: usize| -> u8 {
+        let mut best = u8::MAX;
+        if i > 0 {
+            best = best.min(byte_rarity(pat[i - 1]));
+        }
+        if i + 1 < pat.len() {
+            best = best.min(byte_rarity(pat[i + 1]));
+        }
+        best
+    };
+    let anchor = (0..pat.len())
+        .min_by_key(|&i| (byte_rarity(pat[i]), neighbour_rarity(i)))
+        .unwrap_or(0);
+    let b = pat[anchor];
+    if byte_rarity(b) <= 10
+        && !matches!(
+            b,
+            b'=' | b'-'
+                | b'_'
+                | b'"'
+                | b'\''
+                | b':'
+                | b';'
+                | b','
+                | b'.'
+                | b'/'
+                | b'\\'
+                | b'|'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'<'
+                | b'>'
+        )
+    {
+        return (0, anchor);
+    }
+    if byte_rarity(b) >= 150 && pat.len() >= 3 {
+        let tri = (0..pat.len() - 2)
+            .min_by_key(|&i| {
+                byte_rarity(pat[i]) as u16
+                    + byte_rarity(pat[i + 1]) as u16
+                    + byte_rarity(pat[i + 2]) as u16
+            })
+            .unwrap_or(0);
+        return (2, tri);
+    }
+    // Rarest adjacent pair; ties prefer the pair ending in the
+    // rarer byte, then the later pair (`qux` checks `ux`, not
+    // `qu` — `q` is almost always followed by `u`, so `qu`
+    // candidates are frequent while `ux` candidates are not).
+    let pair = (0..pat.len() - 1)
+        .min_by_key(|&i| {
+            (
+                byte_rarity(pat[i]) as u16 + byte_rarity(pat[i + 1]) as u16,
+                byte_rarity(pat[i + 1]),
+                std::cmp::Reverse(i),
+            )
+        })
+        .unwrap_or(0);
+    (1, pair)
+}
+
 /// First index >= `from` where `hay[i]==a && hay[i+1]==b`.
 /// AVX2 shifted-compare where available, memchr+check otherwise.
 pub(crate) fn memchr_pair(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {
@@ -187,6 +270,29 @@ unsafe fn memchr_pair_avx2(a: u8, b: u8, haystack: &[u8], from: usize) -> Option
     let pa = _mm256_set1_epi8(a as i8);
     let pb = _mm256_set1_epi8(b as i8);
     let mut i = from;
+    // 128-byte unrolled absent scan: independent blocks keep the
+    // load/compare ports busy instead of serializing on movemask.
+    while i + 129 <= haystack.len() {
+        let mut masks = [0u32; 4];
+        for (k, m) in masks.iter_mut().enumerate() {
+            let at = i + k * 32;
+            // SAFETY: at+33 <= i+129 <= len, both loads in-bounds.
+            let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at) as *const __m256i) };
+            let y = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at + 1) as *const __m256i) };
+            *m = _mm256_movemask_epi8(_mm256_and_si256(
+                _mm256_cmpeq_epi8(x, pa),
+                _mm256_cmpeq_epi8(y, pb),
+            )) as u32;
+        }
+        if masks[0] | masks[1] | masks[2] | masks[3] != 0 {
+            for (k, &m) in masks.iter().enumerate() {
+                if m != 0 {
+                    return Some(i + k * 32 + m.trailing_zeros() as usize);
+                }
+            }
+        }
+        i += 128;
+    }
     while i + 33 <= haystack.len() {
         // SAFETY: i+33 <= len, both 32-byte loads in-bounds.
         let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i) as *const __m256i) };
@@ -240,6 +346,28 @@ unsafe fn memchr_triple_avx2(a: u8, b: u8, c: u8, haystack: &[u8], from: usize) 
         _mm256_set1_epi8(c as i8),
     );
     let mut i = from;
+    while i + 130 <= haystack.len() {
+        let mut masks = [0u32; 4];
+        for (k, m) in masks.iter_mut().enumerate() {
+            let at = i + k * 32;
+            // SAFETY: at+34 <= i+130 <= len, three loads in-bounds.
+            let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at) as *const __m256i) };
+            let y = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at + 1) as *const __m256i) };
+            let z = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at + 2) as *const __m256i) };
+            *m = _mm256_movemask_epi8(_mm256_and_si256(
+                _mm256_and_si256(_mm256_cmpeq_epi8(x, pa), _mm256_cmpeq_epi8(y, pb)),
+                _mm256_cmpeq_epi8(z, pc),
+            )) as u32;
+        }
+        if masks[0] | masks[1] | masks[2] | masks[3] != 0 {
+            for (k, &m) in masks.iter().enumerate() {
+                if m != 0 {
+                    return Some(i + k * 32 + m.trailing_zeros() as usize);
+                }
+            }
+        }
+        i += 128;
+    }
     while i + 34 <= haystack.len() {
         // SAFETY: i+34 <= len, three 32-byte loads in-bounds.
         let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i) as *const __m256i) };
@@ -349,32 +477,58 @@ fn word_ok_at(data: &[u8], s: usize, e: usize) -> bool {
 /// Verify `pat` at `cand` (masked u64 compare when it fits).
 #[inline]
 fn verify_at(data: &[u8], cand: usize, pat: &[u8], ci: bool) -> bool {
-    if cand + pat.len() > data.len() {
-        return false;
-    }
-    let slice = &data[cand..cand + pat.len()];
-    if ci {
-        slice.eq_ignore_ascii_case(pat)
-    } else if pat.len() <= 8 && cand + 8 <= data.len() {
-        let mask = if pat.len() == 8 {
+    PatVerify::new(pat, ci).check(data, cand)
+}
+
+/// Pattern verifier with the masked-u64 expectation precomputed
+/// once per scan instead of rebuilt per candidate.
+struct PatVerify<'a> {
+    pat: &'a [u8],
+    ci: bool,
+    want: u64,
+    mask: u64,
+}
+
+impl<'a> PatVerify<'a> {
+    fn new(pat: &'a [u8], ci: bool) -> Self {
+        let mask = if pat.len() >= 8 {
             u64::MAX
+        } else if pat.is_empty() {
+            0
         } else {
             (1u64 << (pat.len() * 8)) - 1
         };
         let mut pb = [0u8; 8];
-        pb[..pat.len()].copy_from_slice(pat);
-        let want = u64::from_le_bytes(pb) & mask;
-        let got = u64::from_le_bytes(data[cand..cand + 8].try_into().unwrap()) & mask;
-        got == want
-    } else {
-        slice == pat
+        let n = pat.len().min(8);
+        pb[..n].copy_from_slice(&pat[..n]);
+        PatVerify {
+            pat,
+            ci,
+            want: u64::from_le_bytes(pb) & mask,
+            mask,
+        }
+    }
+
+    #[inline]
+    fn check(&self, data: &[u8], cand: usize) -> bool {
+        if cand + self.pat.len() > data.len() {
+            return false;
+        }
+        if self.ci {
+            data[cand..cand + self.pat.len()].eq_ignore_ascii_case(self.pat)
+        } else if self.pat.len() <= 8 && cand + 8 <= data.len() {
+            let got = u64::from_le_bytes(data[cand..cand + 8].try_into().unwrap()) & self.mask;
+            got == self.want
+        } else {
+            &data[cand..cand + self.pat.len()] == self.pat
+        }
     }
 }
 
 /// Whole-buffer literal span scan: one AVX2 pass over 128-byte
 /// unrolled blocks, iterating candidate bits from the prefilter
-/// mask (Teddy for case-insensitive, shifted-compare triple /
-/// rarest-byte anchor otherwise) instead of re-entering a memchr
+/// mask (Teddy for case-insensitive, rarest-pair/triple
+/// shifted compare otherwise) instead of re-entering a memchr
 /// search per candidate. Returns `None` when AVX2 is unavailable
 /// or the pattern is empty, so callers keep their fallback.
 pub(crate) fn find_literal_spans(
@@ -403,15 +557,31 @@ pub(crate) fn for_each_literal_span(
     word: bool,
     f: &mut impl FnMut(usize, usize) -> bool,
 ) -> Option<()> {
+    for_each_literal_span_from(data, pat, 0, ci, word, f)
+}
+
+/// As `for_each_literal_span`, occurrences starting at/after
+/// `from` only.
+pub(crate) fn for_each_literal_span_from(
+    data: &[u8],
+    pat: &[u8],
+    from: usize,
+    ci: bool,
+    word: bool,
+    f: &mut impl FnMut(usize, usize) -> bool,
+) -> Option<()> {
     #[cfg(target_arch = "x86_64")]
     {
-        if !pat.is_empty() && data.len() >= 64 && is_x86_feature_detected!("avx2") {
+        if !pat.is_empty()
+            && data.len().saturating_sub(from) >= 64
+            && is_x86_feature_detected!("avx2")
+        {
             // SAFETY: AVX2 runtime-checked; loads in-bounds below.
-            unsafe { find_literal_spans_avx2(data, pat, ci, word, f) };
+            unsafe { find_literal_spans_avx2(data, pat, from, ci, word, f) };
             return Some(());
         }
     }
-    let _ = (data, pat, ci, word, f);
+    let _ = (data, pat, from, ci, word, f);
     None
 }
 
@@ -420,6 +590,7 @@ pub(crate) fn for_each_literal_span(
 unsafe fn find_literal_spans_avx2(
     data: &[u8],
     pat: &[u8],
+    from: usize,
     ci: bool,
     word: bool,
     f: &mut impl FnMut(usize, usize) -> bool,
@@ -429,10 +600,6 @@ unsafe fn find_literal_spans_avx2(
         return;
     }
     let last = data.len() - pat.len();
-    // Prefilter choice: (offset of checked bytes, teddy?)
-    let anchor = (0..pat.len())
-        .min_by_key(|&i| byte_rarity(pat[i]))
-        .unwrap_or(0);
     let tri = if pat.len() >= 3 {
         (0..pat.len() - 2)
             .min_by_key(|&i| {
@@ -444,23 +611,24 @@ unsafe fn find_literal_spans_avx2(
     } else {
         0
     };
-    // mode: 0 = anchor byte, 1 = shifted triple, 2 = teddy (ci)
+    // mode: 0 = anchor byte, 1 = shifted pair, 2 = shifted
+    // triple, 3 = teddy (ci), per `literal_prefilter`.
     let (mode, off, teddy) = if ci {
         let k = pat.len().min(3);
         let off = if pat.len() >= 3 { tri } else { 0 };
-        (2u8, off, Teddy::new(&[pat], off, k, true))
-    } else if pat.len() >= 3 {
-        (1u8, tri, None)
+        (3u8, off, Teddy::new(&[pat], off, k, true))
     } else {
-        (0u8, anchor, None)
+        let (mode, off) = literal_prefilter(pat);
+        (mode, off, None)
     };
+    let verify = PatVerify::new(pat, ci);
     let pa = _mm256_set1_epi8(pat[off] as i8);
     let pb = _mm256_set1_epi8(pat[(off + 1).min(pat.len() - 1)] as i8);
     let pc = _mm256_set1_epi8(pat[(off + 2).min(pat.len() - 1)] as i8);
     let ptr = data.as_ptr();
     let scan_end = last + off + 1; // candidate checked-byte positions < scan_end
-    let mut pos = 0usize; // next match start allowed
-    let mut i = off;
+    let mut pos = from; // next match start allowed
+    let mut i = from + off;
     // 128-byte unrolled main loop with software prefetch ahead.
     while i + 128 + 2 < data.len() && i < scan_end {
         // SAFETY: i+130 < len; prefetch is a hint, any address ok.
@@ -469,7 +637,7 @@ unsafe fn find_literal_spans_avx2(
         for (blk, m) in masks.iter_mut().enumerate() {
             let at = i + blk * 32;
             *m = match mode {
-                2 => match &teddy {
+                3 => match &teddy {
                     // SAFETY: at+32+k-1 <= i+96+32+2 < len.
                     Some(t) => unsafe { t.mask_at(ptr, at) },
                     None => 0,
@@ -478,13 +646,13 @@ unsafe fn find_literal_spans_avx2(
                     // SAFETY: at+34 <= i+130 < len.
                     let x = unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) };
                     let mut eq = _mm256_cmpeq_epi8(x, pa);
-                    if mode == 1 {
+                    if mode >= 1 {
                         let y = unsafe { _mm256_loadu_si256(ptr.add(at + 1) as *const __m256i) };
+                        eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(y, pb));
+                    }
+                    if mode >= 2 {
                         let z = unsafe { _mm256_loadu_si256(ptr.add(at + 2) as *const __m256i) };
-                        eq = _mm256_and_si256(
-                            eq,
-                            _mm256_and_si256(_mm256_cmpeq_epi8(y, pb), _mm256_cmpeq_epi8(z, pc)),
-                        );
+                        eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(z, pc));
                     }
                     _mm256_movemask_epi8(eq) as u32
                 }
@@ -498,9 +666,7 @@ unsafe fn find_literal_spans_avx2(
                 if cand < pos || cand > last {
                     continue;
                 }
-                if verify_at(data, cand, pat, ci)
-                    && (!word || word_ok_at(data, cand, cand + pat.len()))
-                {
+                if verify.check(data, cand) && (!word || word_ok_at(data, cand, cand + pat.len())) {
                     if !f(cand, cand + pat.len()) {
                         return;
                     }
@@ -515,7 +681,7 @@ unsafe fn find_literal_spans_avx2(
     // Tail: 32-byte blocks, then scalar candidates via memchr.
     while i + 34 <= data.len() && i < scan_end {
         let mut mask = match mode {
-            2 => match &teddy {
+            3 => match &teddy {
                 // SAFETY: i+34 <= len covers k<=3.
                 Some(t) => unsafe { t.mask_at(ptr, i) },
                 None => 0,
@@ -524,13 +690,13 @@ unsafe fn find_literal_spans_avx2(
                 // SAFETY: i+34 <= len.
                 let x = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
                 let mut eq = _mm256_cmpeq_epi8(x, pa);
-                if mode == 1 {
+                if mode >= 1 {
                     let y = unsafe { _mm256_loadu_si256(ptr.add(i + 1) as *const __m256i) };
+                    eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(y, pb));
+                }
+                if mode >= 2 {
                     let z = unsafe { _mm256_loadu_si256(ptr.add(i + 2) as *const __m256i) };
-                    eq = _mm256_and_si256(
-                        eq,
-                        _mm256_and_si256(_mm256_cmpeq_epi8(y, pb), _mm256_cmpeq_epi8(z, pc)),
-                    );
+                    eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(z, pc));
                 }
                 _mm256_movemask_epi8(eq) as u32
             }
@@ -542,8 +708,7 @@ unsafe fn find_literal_spans_avx2(
             if cand < pos || cand > last {
                 continue;
             }
-            if verify_at(data, cand, pat, ci) && (!word || word_ok_at(data, cand, cand + pat.len()))
-            {
+            if verify.check(data, cand) && (!word || word_ok_at(data, cand, cand + pat.len())) {
                 if !f(cand, cand + pat.len()) {
                     return;
                 }
@@ -557,7 +722,7 @@ unsafe fn find_literal_spans_avx2(
     // Remaining starts: direct check (at most ~34+pat.len()).
     let mut cand = pos.max(i.saturating_sub(off));
     while cand <= last {
-        if verify_at(data, cand, pat, ci) && (!word || word_ok_at(data, cand, cand + pat.len())) {
+        if verify.check(data, cand) && (!word || word_ok_at(data, cand, cand + pat.len())) {
             if !f(cand, cand + pat.len()) {
                 return;
             }
@@ -710,13 +875,38 @@ unsafe fn find_multi_literal_spans_avx2(
 /// prefilter on the rarest adjacent pair. This keeps common-letter
 /// patterns like `the` from degenerating into per-byte checks.
 fn find_candidate(haystack: &[u8], pattern: &[u8], pos: usize) -> Option<usize> {
-    let anchor = (0..pattern.len())
-        .min_by_key(|&i| byte_rarity(pattern[i]))
-        .unwrap_or(0);
-    if pattern.len() >= 3 && (40..100).contains(&byte_rarity(pattern[anchor])) {
-        // 3-byte Teddy-lite: rarest adjacent triple, AVX2 shifted
-        // compares. `the` in a log full of `path=` needs the third
-        // byte to reject nearly every candidate.
+    // Restart-per-candidate search pays per false candidate, so
+    // structural-punctuation patterns (`status=`, whose `s=`
+    // pair matches every `key=`) check a triple here even
+    // though the streaming span/count scans prefer the pair
+    // (their candidate verifies are cheap and in-mask).
+    let structural = pattern.len() >= 3
+        && pattern.iter().any(|&c| {
+            byte_rarity(c) <= 10
+                && matches!(
+                    c,
+                    b'=' | b'-'
+                        | b'_'
+                        | b'"'
+                        | b'\''
+                        | b':'
+                        | b';'
+                        | b','
+                        | b'.'
+                        | b'/'
+                        | b'\\'
+                        | b'|'
+                        | b'('
+                        | b')'
+                        | b'['
+                        | b']'
+                        | b'{'
+                        | b'}'
+                        | b'<'
+                        | b'>'
+                )
+        });
+    let (mode, off) = if structural {
         let tri = (0..pattern.len() - 2)
             .min_by_key(|&i| {
                 byte_rarity(pattern[i]) as u16
@@ -724,27 +914,25 @@ fn find_candidate(haystack: &[u8], pattern: &[u8], pos: usize) -> Option<usize> 
                     + byte_rarity(pattern[i + 2]) as u16
             })
             .unwrap_or(0);
-        let hit = memchr_triple(
-            pattern[tri],
-            pattern[tri + 1],
-            pattern[tri + 2],
-            haystack,
-            pos + tri,
-        )?;
-        if hit < tri {
-            return None;
-        }
-        Some(hit - tri)
-    } else if pattern.len() == 2 && byte_rarity(pattern[anchor]) >= 40 {
-        let hit = memchr_pair(pattern[0], pattern[1], haystack, pos)?;
-        Some(hit)
+        (2, tri)
     } else {
-        let hit = memchr(pattern[anchor], haystack, pos + anchor)?;
-        if hit < anchor {
-            return None;
-        }
-        Some(hit - anchor)
+        literal_prefilter(pattern)
+    };
+    let hit = match mode {
+        2 => memchr_triple(
+            pattern[off],
+            pattern[off + 1],
+            pattern[off + 2],
+            haystack,
+            pos + off,
+        )?,
+        1 => memchr_pair(pattern[off], pattern[off + 1], haystack, pos + off)?,
+        _ => memchr(pattern[off], haystack, pos + off)?,
+    };
+    if hit < off {
+        return None;
     }
+    Some(hit - off)
 }
 
 /// Count non-overlapping occurrences of `pattern`. Searches for the
@@ -781,6 +969,7 @@ unsafe fn count_range_avx2(
     if range_start >= end {
         return (0, None, range_start);
     }
+    let verify = PatVerify::new(pattern, false);
     let pa = _mm256_set1_epi8(pattern[off] as i8);
     let pb = _mm256_set1_epi8(pattern[(off + 1).min(pattern.len() - 1)] as i8);
     let pc = _mm256_set1_epi8(pattern[(off + 2).min(pattern.len() - 1)] as i8);
@@ -823,7 +1012,7 @@ unsafe fn count_range_avx2(
                 if cand < pos || cand >= end {
                     continue;
                 }
-                if verify_at(haystack, cand, pattern, false) {
+                if verify.check(haystack, cand) {
                     if first.is_none() {
                         first = Some(cand);
                     }
@@ -857,7 +1046,7 @@ unsafe fn count_range_avx2(
             if cand < pos || cand >= end {
                 continue;
             }
-            if verify_at(haystack, cand, pattern, false) {
+            if verify.check(haystack, cand) {
                 if first.is_none() {
                     first = Some(cand);
                 }
@@ -870,7 +1059,10 @@ unsafe fn count_range_avx2(
         }
         i += 32;
     }
-    // Tail via the generic candidate loop.
+    // Tail via the generic candidate loop. Starts before
+    // `i - off` were already mask-checked above; rescanning them
+    // would double the absent-pattern cost.
+    pos = pos.max(i.saturating_sub(off));
     while pos < end {
         let Some(cand) = find_candidate(haystack, pattern, pos) else {
             break;
@@ -958,6 +1150,8 @@ unsafe fn count_range_avx512(
         }
         i += 64;
     }
+    // Starts before `i - off` were already mask-checked above.
+    pos = pos.max(i.saturating_sub(off));
     while pos < end {
         let Some(cand) = find_candidate(haystack, pattern, pos) else {
             break;
@@ -998,24 +1192,7 @@ fn count_substring_range(
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
     {
         if range_end.saturating_sub(range_start) >= 4096 {
-            let anchor = (0..pattern.len())
-                .min_by_key(|&i| byte_rarity(pattern[i]))
-                .unwrap_or(0);
-            let (mode, off) =
-                if pattern.len() >= 3 && (40..100).contains(&byte_rarity(pattern[anchor])) {
-                    let tri = (0..pattern.len() - 2)
-                        .min_by_key(|&i| {
-                            byte_rarity(pattern[i]) as u16
-                                + byte_rarity(pattern[i + 1]) as u16
-                                + byte_rarity(pattern[i + 2]) as u16
-                        })
-                        .unwrap_or(0);
-                    (2u8, tri)
-                } else if pattern.len() == 2 && byte_rarity(pattern[anchor]) >= 40 {
-                    (1u8, 0usize)
-                } else {
-                    (0u8, anchor)
-                };
+            let (mode, off) = literal_prefilter(pattern);
             // SAFETY: compile-time avx512bw (see memchr).
             return unsafe {
                 count_range_avx512(haystack, pattern, range_start, range_end, mode, off)
@@ -1025,24 +1202,7 @@ fn count_substring_range(
     #[cfg(target_arch = "x86_64")]
     {
         if range_end.saturating_sub(range_start) >= 4096 && is_x86_feature_detected!("avx2") {
-            let anchor = (0..pattern.len())
-                .min_by_key(|&i| byte_rarity(pattern[i]))
-                .unwrap_or(0);
-            let (mode, off) =
-                if pattern.len() >= 3 && (40..100).contains(&byte_rarity(pattern[anchor])) {
-                    let tri = (0..pattern.len() - 2)
-                        .min_by_key(|&i| {
-                            byte_rarity(pattern[i]) as u16
-                                + byte_rarity(pattern[i + 1]) as u16
-                                + byte_rarity(pattern[i + 2]) as u16
-                        })
-                        .unwrap_or(0);
-                    (2u8, tri)
-                } else if pattern.len() == 2 && byte_rarity(pattern[anchor]) >= 40 {
-                    (1u8, 0usize)
-                } else {
-                    (0u8, anchor)
-                };
+            let (mode, off) = literal_prefilter(pattern);
             // SAFETY: AVX2 runtime-checked above.
             return unsafe {
                 count_range_avx2(haystack, pattern, range_start, range_end, mode, off)
@@ -1676,6 +1836,72 @@ mod tests {
             count_substring(&hay, b"ERROR")
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn literal_prefilter_modes_match_naive() {
+        // One pattern per prefilter mode (rare anchor / pair /
+        // triple) plus structural punctuation; spans, count and
+        // find must equal a naive scan on data with hits at
+        // block boundaries and near the tail.
+        let mut hay = Vec::new();
+        let filler = b"2026 INFO user=alice worker-3 status=200 ms=42 msg=\"request ok\"\n";
+        while hay.len() < 8192 {
+            hay.extend_from_slice(filler);
+        }
+        for pat in [
+            &b"zzqqx"[..],
+            b"qux",
+            b"status=",
+            b"ERROR",
+            b"the",
+            b"404",
+            b"by",
+            b"a=",
+            b"www",
+            b"request",
+            b"INFO",
+            b"worker-",
+            b"ms=",
+            b"E",
+            b"aa",
+        ] {
+            let mut with_hits = hay.clone();
+            for at in [0usize, 31, 32, 127, 128, 4096] {
+                with_hits[at..at + pat.len()].copy_from_slice(pat);
+            }
+            let tail = with_hits.len() - pat.len();
+            with_hits[tail..].copy_from_slice(pat);
+            let mut naive = Vec::new();
+            let mut i = 0;
+            while i + pat.len() <= with_hits.len() {
+                if &with_hits[i..i + pat.len()] == pat {
+                    naive.push((i, i + pat.len()));
+                    i += pat.len();
+                } else {
+                    i += 1;
+                }
+            }
+            // Spans scan is AVX2-only; None keeps caller fallback.
+            if let Some(spans) = find_literal_spans(&with_hits, pat, false, false, false) {
+                assert_eq!(spans, naive, "spans pat={pat:?}");
+            }
+            assert_eq!(
+                count_substring(&with_hits, pat),
+                naive.len() as u64,
+                "count pat={pat:?}"
+            );
+            assert_eq!(
+                find_substring(&with_hits, pat, 0),
+                naive.first().map(|&(a, _)| a),
+                "find pat={pat:?}"
+            );
+            // Absent in the plain filler for the no-match shapes.
+            if matches!(pat, b"zzqqx" | b"qux" | b"ERROR" | b"404" | b"www") {
+                assert_eq!(find_substring(&hay, pat, 0), None, "absent pat={pat:?}");
+                assert_eq!(count_substring(&hay, pat), 0, "absent pat={pat:?}");
+            }
+        }
     }
 
     #[test]
@@ -2399,7 +2625,14 @@ pub fn find_substring(haystack: &[u8], pattern: &[u8], from: usize) -> Option<us
     if pattern.len() == 1 {
         return memchr(pattern[0], haystack, from);
     }
+    // Candidate loop first: a hit (or absence) usually resolves
+    // in one pair/triple scan, and per-occurrence callers with a
+    // hit a few dozen bytes away avoid large-scan setup. Only
+    // when false candidates keep restarting the search (anchor
+    // pair frequent, full pattern absent) switch to one
+    // streaming mask pass over the remainder.
     let mut pos = from;
+    let mut tries = 0usize;
     while pos + pattern.len() <= haystack.len() {
         let cand = find_candidate(haystack, pattern, pos)?;
         if cand + pattern.len() > haystack.len() {
@@ -2413,6 +2646,19 @@ pub fn find_substring(haystack: &[u8], pattern: &[u8], from: usize) -> Option<us
             return Some(cand);
         }
         pos = cand + 1;
+        tries += 1;
+        if tries >= 4 && haystack.len().saturating_sub(pos) >= 4096 {
+            let mut found = None;
+            let streamed =
+                for_each_literal_span_from(haystack, pattern, pos, false, false, &mut |a, _| {
+                    found = Some(a);
+                    false
+                });
+            if streamed.is_some() {
+                return found;
+            }
+            tries = 0;
+        }
     }
     None
 }
@@ -2474,6 +2720,26 @@ unsafe fn memchr2_avx2(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usi
     let pa = _mm256_set1_epi8(a as i8);
     let pb = _mm256_set1_epi8(b as i8);
     let mut i = from;
+    while i + 128 <= haystack.len() {
+        let mut masks = [0u32; 4];
+        for (k, m) in masks.iter_mut().enumerate() {
+            // SAFETY: i+128 <= len, four in-bounds loads.
+            let x =
+                unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + k * 32) as *const __m256i) };
+            *m = _mm256_movemask_epi8(_mm256_or_si256(
+                _mm256_cmpeq_epi8(x, pa),
+                _mm256_cmpeq_epi8(x, pb),
+            )) as u32;
+        }
+        if masks[0] | masks[1] | masks[2] | masks[3] != 0 {
+            for (k, &m) in masks.iter().enumerate() {
+                if m != 0 {
+                    return Some(i + k * 32 + m.trailing_zeros() as usize);
+                }
+            }
+        }
+        i += 128;
+    }
     while i + 32 <= haystack.len() {
         // SAFETY: i+32 <= len.
         let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i) as *const __m256i) };

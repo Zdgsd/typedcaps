@@ -241,3 +241,45 @@ substring/memchr kernels in the regex stack scan faster than
 the in-crate AVX2 kernels under this quota. Note fancy-regex
 also supports look-around/backreferences, which fast::Regex
 does not; this race covers the shared subset only.
+
+## Round 10: absent-literal scans
+
+The two round-9 losses were absent-literal scans. Root causes:
+the streaming span scan always paid triple shifted compares;
+the required-literal pre-check anchored on the literal's first
+byte (`qux` restarted memchr on every `q` in "request"/"query");
+and the count scan rescanned its whole range in the tail loop
+when no candidate had advanced the position. Fixes: a shared
+prefilter choice (rarest adjacent pair — `qux` checks `ux`,
+`zzqqx` checks `qx` — triple for all-common-letter patterns,
+single byte only for uncommon punctuation; structural
+patterns like `status=` check a triple in the
+restart-per-candidate search, whose `s=` pair matches every
+`key=`), precomputed masked-u64 candidate verification,
+128-byte unrolled pair/triple/memchr2 absent scans,
+single-streaming-pass fallback in `find_substring` when false
+candidates keep restarting it, and a streaming required-literal
+pass for `.*<literal>` count candidates.
+
+Same setup as round 9 (10MB log, count, 7 interleaved rounds,
+identical counts asserted, min ms). Quiet-machine rerun
+attempted again; load stayed ~2.3-2.8 on the 1.5-core quota,
+though medians tracked mins closely in this run.
+
+| pattern | count | round 10 | fancy-regex 0.22 | verdict |
+|---|---|---|---|---|
+| `zzqqx\d+` (no match) | 0 | **0.39** | 0.42 | WIN (was 0.49 vs 0.36 LOSS) |
+| `(foo\|bar\|baz)+qux` (no match) | 0 | **0.29** | 0.91 | WIN (was 1.83 vs 0.92 LOSS) |
+| `.*status=\d+.*` | 120981 | **42.5** | 83.6 | WIN (streaming candidates) |
+| `worker-\d+` | 120981 | **4.2** | 14.6 | WIN |
+| `status=\d+` | 120981 | **4.2** | 14.2 | WIN |
+| `user=\w+` | 120981 | **6.3** | 20.2 | WIN |
+| `ms=\d{2,3}\b` | 119813 | **5.4** | 13.0 | WIN |
+| `ERROR\|WARN\|FATAL` | 5272 | 1.86 | **1.75** | LOSS this run (round 9: WIN 1.4 vs 1.8; Teddy alt scan unchanged, within run-to-run noise) |
+
+Full 24-pattern table this run: 23/24 WIN, the one loss
+above. Absent-literal margins are small in absolute terms
+(sub-millisecond) and flip with machine noise; the `qux`
+shape (frequent first byte, absent literal) is the robust
+win. fancy-regex still supports look-around/backreferences,
+which fast::Regex does not; shared subset only.
