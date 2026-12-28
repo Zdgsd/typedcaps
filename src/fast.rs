@@ -143,7 +143,7 @@ pub fn parse_item_id(s: &str) -> Option<u64> {
     let start = s.find("\"id\":")? + 5;
     let mut v: u64 = 0;
     let mut any = false;
-    for &b in s[start..].as_bytes() {
+    for &b in &s.as_bytes()[start..] {
         if b.is_ascii_digit() {
             v = v.checked_mul(10)?.checked_add((b - b'0') as u64)?;
             any = true;
