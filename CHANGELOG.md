@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   paths under compile-time target_feature; HTTP head single-scan.
   Honest losses: memmem/memchr sequential, foldhash large hash,
   cat/sendfile; no general regex engine yet.
+- `typedcaps::search` + `tgrep` binary: rg-parity search (parallel
+  walk, gitignore/hidden/binary, own regex NFA+DFA engine, context,
+  count/files/only-matching, types/globs, mmap). 28-case matrix vs
+  ripgrep 14.1.0, identical outputs, wins most cases on contended
+  VM; single-file mmap mins still flip (see OSS_BENCHMARKS.md).
+- `fast::memchr2`, `fast::count_byte`.
 - Checker qualified-path resolution: transitive caps propagate only
   through scope-resolved callees (mod/impl/trait + file path);
   ambiguous/generic bare names produce no edge. Ripgrep audit

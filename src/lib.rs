@@ -792,6 +792,7 @@ pub fn first<'a, T>(xs: ViewSlice<'a, T>) -> Option<View<'a, T>> {
 }
 
 pub mod fast;
+pub mod search;
 
 #[cfg(test)]
 mod tests {

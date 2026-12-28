@@ -140,16 +140,64 @@ fn memchr_swar(needle: u8, haystack: &[u8], from: usize) -> Option<usize> {
     None
 }
 
+/// Index of first occurrence of either byte at/after `from`.
+/// AVX2 where available (case-insensitive literal anchor scan).
+#[inline]
+pub fn memchr2(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if haystack.len().saturating_sub(from) >= 32 && is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked; full in-bounds chunks only.
+            return unsafe { memchr2_avx2(a, b, haystack, from) };
+        }
+    }
+    let mut i = from;
+    while i < haystack.len() {
+        if haystack[i] == a || haystack[i] == b {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn memchr2_avx2(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let pa = _mm256_set1_epi8(a as i8);
+    let pb = _mm256_set1_epi8(b as i8);
+    let mut i = from;
+    while i + 32 <= haystack.len() {
+        // SAFETY: i+32 <= len.
+        let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i) as *const __m256i) };
+        let eq = _mm256_or_si256(_mm256_cmpeq_epi8(x, pa), _mm256_cmpeq_epi8(x, pb));
+        let mask = _mm256_movemask_epi8(eq) as u32;
+        if mask != 0 {
+            return Some(i + mask.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    while i < haystack.len() {
+        if haystack[i] == a || haystack[i] == b {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Approximate byte frequency rank (lower = rarer) for anchor
 /// selection. Uppercase/digits/punctuation are rare in log/text
 /// workloads; common lowercase/space are not.
-fn byte_rarity(b: u8) -> u8 {
+pub(crate) fn byte_rarity(b: u8) -> u8 {
     match b {
         b' ' | b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' => 200,
         b'h' | b'l' | b'd' | b'c' | b'u' | b'm' | b'f' | b'p' | b'g' => 150,
         b'w' | b'y' | b'b' | b'v' | b'k' | b'x' | b'j' | b'q' | b'z' => 100,
         b'\n' => 120,
         b'0'..=b'9' => 60,
+        b'T' | b'S' | b'C' | b'A' | b'I' | b'E' | b'R' => 55,
         b'A'..=b'Z' => 40,
         _ => 10,
     }
@@ -157,7 +205,7 @@ fn byte_rarity(b: u8) -> u8 {
 
 /// First index >= `from` where `hay[i]==a && hay[i+1]==b`.
 /// AVX2 shifted-compare where available, memchr+check otherwise.
-fn memchr_pair(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {
+pub(crate) fn memchr_pair(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
         if haystack.len().saturating_sub(from) >= 33 && is_x86_feature_detected!("avx2") {
@@ -208,7 +256,7 @@ unsafe fn memchr_pair_avx2(a: u8, b: u8, haystack: &[u8], from: usize) -> Option
 
 /// First index >= `from` where hay[i..i+3] == [a,b,c]. AVX2
 /// triple shifted-compare where available.
-fn memchr_triple(a: u8, b: u8, c: u8, haystack: &[u8], from: usize) -> Option<usize> {
+pub(crate) fn memchr_triple(a: u8, b: u8, c: u8, haystack: &[u8], from: usize) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
         if haystack.len().saturating_sub(from) >= 34 && is_x86_feature_detected!("avx2") {

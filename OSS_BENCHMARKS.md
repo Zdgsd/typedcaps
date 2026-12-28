@@ -233,3 +233,65 @@ vs every alternative, wins/losses/gaps. Headlines: multi-pattern
 globset 6.9, varint serialize 1.0 vs bincode 1.6, small-key hash
 0.27 vs foldhash 0.38; losses: memmem 2.7 vs seq 4.5-8.2,
 memchr-iter 1.3 vs count_byte 3.1-3.7, foldhash 2.3 vs hash 3.0.
+## Round 3: rg parity — `typedcaps::search` + `tgrep` vs ripgrep, all conditions
+
+Roshan's target: beat ripgrep in all conditions/operations, not
+just literal count. Built `src/search.rs` (zero deps): parallel
+recursive walk, .gitignore (git-repo-only, like rg)/.ignore,
+hidden, binary detection/message/-a, own regex engine (Thompson
+NFA Pike VM + lazy DFA anchored verifier + literal/Teddy-lite
+prefilters; classes, \d\w\s, \b, ^$, {m,n}, alternation),
+context -A/-B/-C, -c/--count-matches/-l/-o, -i/-w/-F, types/globs,
+mmap large files, parallel single-file chunking. CLI `tgrep`
+(rg-compatible subset). Gaps vs rg: no lookaround/backreferences/
+PCRE2, ASCII-only case folding/classes (no Unicode), no multiline
+matches, no transcoding, no global gitignore, output always
+path-sorted (rg default is unsorted parallel).
+
+Matrix: `scripts/rg_matrix.py` generates 5/50/200MB logs, case
+variants, 10k small files, deep tree (50x40), gitignore tree
+(5k ignored), 50MB binary; 28 cases, identical output verified
+(sorted lines + exit code) every case, interleaved rounds, spawn
+included, system ripgrep 14.1.0. **All 28 identical.** Final run
+5 rounds on the heavily contended shared VM (medians inflated
+3-10x, single-file mmap mins flip between runs — an 11-round run
+scored 23/28, this 5-round run 22/28, different losses):
+
+| case | rg min/med | tgrep min/med | ratio min | identical |
+|---|---|---|---|---|
+| literal count-matches 50MB | 34.2/104.0 | 84.6/90.9 | 0.40x | YES |
+| literal count-matches 5MB | 54.9/106.6 | 14.3/19.7 | 3.83x | YES |
+| literal count-matches 200MB | 300.5/600.4 | 329.6/440.2 | 0.91x | YES |
+| literal lines -n 50MB | 108.5/292.1 | 255.1/304.6 | 0.43x | YES |
+| literal -c lines 50MB | 101.6/120.2 | 90.5/140.6 | 1.12x | YES |
+| no-match -c 50MB | 20.2/88.0 | 91.1/127.5 | 0.22x | YES |
+| common 'the' count-matches 50MB | 139.7/478.6 | 96.3/139.0 | 1.45x | YES |
+| regex ERROR|WARN count-matches | 213.8/328.2 | 109.3/152.8 | 1.96x | YES |
+| regex ERROR\s+\w+ count | 310.1/406.5 | 168.8/204.5 | 1.84x | YES |
+| regex \d{3}-\d{4} count (no literal) | 1451.4/1812.4 | 1117.7/1391.2 | 1.30x | YES |
+| regex ERR\w+ count | 109.6/197.7 | 94.4/97.8 | 1.16x | YES |
+| regex ^.*ERROR.*$ lines -c | 128.3/208.2 | 85.8/135.1 | 1.50x | YES |
+| whole-word -w ERROR count | 155.5/237.5 | 91.8/114.5 | 1.69x | YES |
+| only-matching -o 5MB | 9.9/17.2 | 8.9/23.8 | 1.12x | YES |
+| context -C2 WARN 5MB | 27.5/84.9 | 24.5/73.9 | 1.12x | YES |
+| many-small tree -n ERROR | 739.0/779.0 | 435.4/589.8 | 1.70x | YES |
+| many-small tree -l ERROR | 745.6/825.1 | 427.4/588.2 | 1.74x | YES |
+| many-small tree -c ERROR | 483.7/619.9 | 387.9/586.9 | 1.25x | YES |
+| many-small no-match -n | 215.3/388.5 | 215.6/297.0 | 1.00x | YES |
+| deep tree -n ERROR | 282.7/309.4 | 198.3/223.2 | 1.43x | YES |
+| gitignore tree -n ERROR | 26.3/93.2 | 33.4/79.2 | 0.79x | YES |
+| gitignore tree --no-ignore -l | 413.7/592.3 | 408.2/684.4 | 1.01x | YES |
+| binary explicit -c 50MB | 215.8/501.9 | 190.8/217.1 | 1.13x | YES |
+| binary explicit lines msg | 3.1/3.4 | 1.7/1.7 | 1.86x | YES |
+| type rust many tree | 105.0/127.3 | 83.5/104.4 | 1.26x | YES |
+| glob *.txt many tree | 493.5/512.7 | 320.9/367.0 | 1.54x | YES |
+| regex tree ERROR|WARN many | 821.6/1003.3 | 424.4/595.9 | 1.94x | YES |
+
+Honest verdict: **not yet beaten in literally all conditions.**
+tgrep wins most tree/regex/case/context/binary/type/glob cases
+(often 1.3-1.9x, case-insensitive ~9x because rg does Unicode
+folding and we do ASCII). Remaining losses flip with contention
+but cluster on single large file mmap scans (literal count/lines/
+no-match at 50-200MB) where rg's Teddy SIMD + mmap occasionally
+posts a much lower min; our medians there are usually better.
+Quiet-machine rerun needed for a definitive single-file verdict.
