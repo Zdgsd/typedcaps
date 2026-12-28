@@ -1,0 +1,49 @@
+use std::process::Command;
+
+fn check(fixture: &str) -> (bool, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_typedcaps-check"))
+        .arg(format!(
+            "{}/tests/fixtures/{fixture}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .output()
+        .expect("run checker");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+#[test]
+fn good_code_passes() {
+    let (ok, out) = check("good.rs");
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn undeclared_fs_caught() {
+    let (ok, out) = check("bad_fs.rs");
+    assert!(!ok);
+    assert!(out.contains("uses Fs"), "{out}");
+    assert!(out.contains("sneaky"), "{out}");
+}
+
+#[test]
+fn transitive_violation_caught() {
+    let (ok, out) = check("bad_transitive.rs");
+    assert!(!ok);
+    assert!(out.contains("undeclared_caller"), "{out}");
+    assert!(out.contains("transitively needs Fs"), "{out}");
+    // middle/top declare via token param: not flagged
+    assert!(!out.contains("fn `middle`"), "{out}");
+    assert!(!out.contains("fn `top`"), "{out}");
+}
+
+#[test]
+fn net_exec_env_clock_caught() {
+    let (ok, out) = check("bad_net_exec_env.rs");
+    assert!(!ok);
+    for cap in ["Net", "Exec", "Env", "Clock"] {
+        assert!(out.contains(&format!("uses {cap}")), "{cap}: {out}");
+    }
+}

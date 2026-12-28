@@ -1,0 +1,518 @@
+//! typedcaps-check — pure-std effect checker closing the macro limit.
+//!
+//! Scans Rust source for capability use that a function did not declare:
+//! direct forbidden paths (`std::fs`, `TcpStream`, `Command::new`,
+//! `env::var`, `SystemTime::now`, ...) and transitive use through calls
+//! to other scanned functions (required caps propagate to callers).
+//!
+//! Declared caps come from `needs! { fn f() needs Fs -> T }` and from
+//! token parameters (`fn f(fs: Fs)`). Escape hatch, greppable:
+//! `// typedcaps: allow Fs` on the line above a function.
+//! `provide!` / `Confirm::grant` mint sites warn unless marked
+//! `// typedcaps: allow-mint`; `--strict-mint` makes them errors.
+//!
+//! This is a lexical checker, not rustc: it cannot see through macros
+//! that expand to forbidden paths, trait-method dispatch, or FFI.
+//! It is a seatbelt for first-party code, not a sandbox. See README
+//! for the syn/proc-macro tradeoff analysis.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const CAPS: [&str; 6] = ["Fs", "Clock", "Host", "Net", "Env", "Exec"];
+
+/// Forbidden substrings (whitespace-normalized) per capability.
+fn forbidden(cap: &str) -> &'static [&'static str] {
+    match cap {
+        "Fs" => &[
+            "std::fs",
+            "fs::read",
+            "fs::write",
+            "fs::remove",
+            "fs::create",
+            "fs::rename",
+            "fs::copy",
+            "fs::metadata",
+            "fs::read_dir",
+            "File::open",
+            "File::create",
+            "OpenOptions::",
+        ],
+        "Net" => &[
+            "std::net",
+            "TcpStream::",
+            "TcpListener::",
+            "UdpSocket::",
+            "ToSocketAddrs",
+        ],
+        "Exec" => &["std::process", "process::Command", "Command::new"],
+        "Env" => &[
+            "std::env",
+            "env::var",
+            "env::args",
+            "env::set_var",
+            "var_os(",
+        ],
+        "Clock" => &["SystemTime::now", "Instant::now"],
+        "Host" => &["std::process::id", "process::id("],
+        _ => &[],
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FnInfo {
+    name: String,
+    file: PathBuf,
+    line: usize,
+    declared: BTreeSet<String>,
+    allowed: BTreeSet<String>,
+    body: String,     // comment/string-stripped, whitespace kept
+    body_line: usize, // line where body starts
+}
+
+#[derive(Debug)]
+struct Diag {
+    file: PathBuf,
+    line: usize,
+    msg: String,
+    error: bool,
+}
+
+/// Replace comments and string/char literal contents with spaces,
+/// preserving newlines (so line numbers stay true).
+fn strip(src: &str) -> String {
+    let bytes: Vec<char> = src.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        let next = bytes.get(i + 1).copied().unwrap_or('\0');
+        if c == '/' && next == '/' {
+            while i < bytes.len() && bytes[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+        } else if c == '/' && next == '*' {
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == '/' && bytes.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    out.push(' ');
+                    out.push(' ');
+                    i += 2;
+                } else if bytes[i] == '*' && bytes.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    out.push(' ');
+                    out.push(' ');
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    out.push(if bytes[i] == '\n' { '\n' } else { ' ' });
+                    i += 1;
+                }
+            }
+        } else if c == '"' {
+            out.push('"');
+            i += 1;
+            while i < bytes.len() && bytes[i] != '"' {
+                if bytes[i] == '\\' && i + 1 < bytes.len() {
+                    out.push(' ');
+                    out.push(' ');
+                    i += 2;
+                } else {
+                    out.push(if bytes[i] == '\n' { '\n' } else { ' ' });
+                    i += 1;
+                }
+            }
+            if i < bytes.len() {
+                out.push('"');
+                i += 1;
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Find matching close delimiter starting at `open_idx` (byte index of
+/// the opening char in `chars` terms — we work on char vec for safety).
+fn match_delim(chars: &[char], open_idx: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, &c) in chars.iter().enumerate().skip(open_idx) {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Extract functions from stripped source. Handles plain fns, methods,
+/// and `needs! { fn ... needs Fs, Net fails [E] -> T { ... } }`.
+fn extract_fns(file: &Path, original: &str, stripped: &str) -> Vec<FnInfo> {
+    let chars: Vec<char> = stripped.chars().collect();
+    let orig_lines: Vec<&str> = original.lines().collect();
+    let mut fns = Vec::new();
+    let mut i = 0usize;
+    while i + 2 < chars.len() {
+        // word-boundary "fn"
+        let is_fn = chars[i] == 'f'
+            && chars[i + 1] == 'n'
+            && (i == 0 || !is_ident(chars[i - 1]))
+            && !is_ident(chars[i + 2]);
+        if !is_fn {
+            i += 1;
+            continue;
+        }
+        let fn_line = stripped[..char_byte(stripped, i)].matches('\n').count() + 1;
+        // name
+        let mut j = i + 2;
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        let name_start = j;
+        while j < chars.len() && is_ident(chars[j]) {
+            j += 1;
+        }
+        if j == name_start {
+            i += 2;
+            continue;
+        }
+        let name: String = chars[name_start..j].iter().collect();
+        // skip generics <...>
+        let mut k = j;
+        while k < chars.len() && chars[k].is_whitespace() {
+            k += 1;
+        }
+        if k < chars.len() && chars[k] == '<' {
+            if let Some(end) = match_delim(&chars, k, '<', '>') {
+                k = end + 1;
+            }
+        }
+        while k < chars.len() && chars[k].is_whitespace() {
+            k += 1;
+        }
+        if k >= chars.len() || chars[k] != '(' {
+            i = j;
+            continue;
+        }
+        let Some(params_end) = match_delim(&chars, k, '(', ')') else {
+            break;
+        };
+        let params: String = chars[k..=params_end].iter().collect();
+        // signature tail until body '{' or ';' (trait decl: no body)
+        let mut m = params_end + 1;
+        let mut body_start = None;
+        while m < chars.len() {
+            if chars[m] == '{' {
+                body_start = Some(m);
+                break;
+            }
+            if chars[m] == ';' {
+                break;
+            }
+            m += 1;
+        }
+        let Some(bs) = body_start else {
+            i = params_end + 1;
+            continue;
+        };
+        let tail: String = chars[params_end + 1..bs].iter().collect();
+        let Some(body_end) = match_delim(&chars, bs, '{', '}') else {
+            break;
+        };
+        let body: String = chars[bs..=body_end].iter().collect();
+        let body_line = stripped[..char_byte(stripped, bs)].matches('\n').count() + 1;
+
+        // declared caps: token params + needs list in tail
+        let mut declared = BTreeSet::new();
+        for cap in CAPS {
+            if word_present(&params, cap) {
+                declared.insert(cap.to_string());
+            }
+        }
+        if let Some(pos) = tail.find("needs") {
+            let rest = &tail[pos + 5..];
+            for cap in CAPS {
+                if word_present(rest, cap) {
+                    declared.insert(cap.to_string());
+                }
+            }
+        }
+        // allow comment on preceding lines (original source)
+        let mut allowed = BTreeSet::new();
+        for back in 1..=3usize {
+            if fn_line > back {
+                if let Some(line) = orig_lines.get(fn_line - 1 - back) {
+                    if let Some(pos) = line.find("typedcaps: allow ") {
+                        for cap in CAPS {
+                            if word_present(&line[pos..], cap) {
+                                allowed.insert(cap.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fns.push(FnInfo {
+            name,
+            file: file.to_path_buf(),
+            line: fn_line,
+            declared,
+            allowed,
+            body,
+            body_line,
+        });
+        i = bs + 1; // descend: nested fns also extracted
+    }
+    fns
+}
+
+fn char_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn word_present(hay: &str, word: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = hay[start..].find(word) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || !hay[..abs].chars().last().map(is_ident).unwrap_or(false);
+        let after = abs + word.len();
+        let after_ok =
+            after >= hay.len() || !hay[after..].chars().next().map(is_ident).unwrap_or(false);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + word.len();
+    }
+    false
+}
+
+fn normalize(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Direct forbidden use: cap -> (pattern, line offset within body)
+fn direct_use(f: &FnInfo) -> BTreeMap<String, (String, usize)> {
+    let mut found = BTreeMap::new();
+    for (off, line) in f.body.lines().enumerate() {
+        let norm = normalize(line);
+        for cap in CAPS {
+            if found.contains_key(cap) {
+                continue;
+            }
+            for pat in forbidden(cap) {
+                if norm.contains(pat) {
+                    found.insert(cap.to_string(), (pat.to_string(), off));
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Identifiers called in body: `name(` or `name::<...>(`
+fn callees(f: &FnInfo, known: &BTreeSet<String>) -> BTreeSet<String> {
+    let chars: Vec<char> = f.body.chars().collect();
+    let mut out = BTreeSet::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if is_ident(chars[i]) && (i == 0 || !is_ident(chars[i - 1])) {
+            let start = i;
+            while i < chars.len() && is_ident(chars[i]) {
+                i += 1;
+            }
+            let name: String = chars[start..i].iter().collect();
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let called = (j < chars.len() && chars[j] == '(')
+                || (j + 1 < chars.len() && chars[j] == ':' && chars[j + 1] == ':');
+            if called && known.contains(&name) && name != f.name {
+                out.insert(name);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn collect_rs(path: &Path, out: &mut Vec<PathBuf>) {
+    if path.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for p in paths {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if name == "target" || name.starts_with('.') {
+                    continue;
+                }
+                collect_rs(&p, out);
+            }
+        }
+    } else if path.extension().map(|e| e == "rs").unwrap_or(false) {
+        out.push(path.to_path_buf());
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let strict_mint = args.iter().any(|a| a == "--strict-mint");
+    let paths: Vec<PathBuf> = args
+        .iter()
+        .filter(|a| !a.starts_with("--"))
+        .map(PathBuf::from)
+        .collect();
+    if paths.is_empty() {
+        eprintln!("usage: typedcaps-check [--strict-mint] <file-or-dir>...");
+        return ExitCode::from(2);
+    }
+    let mut files = Vec::new();
+    for p in &paths {
+        collect_rs(p, &mut files);
+    }
+    if files.is_empty() {
+        eprintln!("typedcaps-check: no .rs files found");
+        return ExitCode::from(2);
+    }
+
+    let mut all_fns: Vec<FnInfo> = Vec::new();
+    let mut diags: Vec<Diag> = Vec::new();
+    for file in &files {
+        let Ok(src) = std::fs::read_to_string(file) else {
+            eprintln!("typedcaps-check: cannot read {}", file.display());
+            return ExitCode::from(2);
+        };
+        // mint sites (original lines, comments intact)
+        for (idx, line) in src.lines().enumerate() {
+            let mint = (line.contains("provide!(") && !line.contains("$crate::provide!"))
+                || line.contains("Confirm::grant");
+            if mint && !line.contains("typedcaps: allow-mint") {
+                diags.push(Diag {
+                    file: file.clone(),
+                    line: idx + 1,
+                    msg: "capability mint site (provide!/Confirm::grant) — \
+                          mark `// typedcaps: allow-mint` if this is approval code"
+                        .to_string(),
+                    error: strict_mint,
+                });
+            }
+        }
+        let stripped = strip(&src);
+        all_fns.extend(extract_fns(file, &src, &stripped));
+    }
+
+    // required caps: declared ∪ direct ∪ callees' required (fixpoint)
+    let known: BTreeSet<String> = all_fns.iter().map(|f| f.name.clone()).collect();
+    let mut required: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for f in &all_fns {
+        let entry = required.entry(f.name.clone()).or_default();
+        entry.extend(f.declared.iter().cloned());
+        entry.extend(direct_use(f).into_keys());
+    }
+    loop {
+        let mut changed = false;
+        for f in &all_fns {
+            let mut add = BTreeSet::new();
+            for callee in callees(f, &known) {
+                if let Some(req) = required.get(&callee) {
+                    add.extend(req.iter().cloned());
+                }
+            }
+            let entry = required.entry(f.name.clone()).or_default();
+            let before = entry.len();
+            entry.extend(add);
+            if entry.len() != before {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for f in &all_fns {
+        let direct = direct_use(f);
+        let req = required.get(&f.name).cloned().unwrap_or_default();
+        for cap in &req {
+            // Host functions that mint the cap via provide! in-scope
+            // are the grant point, not a violation.
+            let mints = f.body.contains(&format!(": {cap} =>"))
+                || f.body.contains(&format!(":{cap}=>"))
+                || f.body.contains(&format!(": {cap},"));
+            if f.declared.contains(cap) || f.allowed.contains(cap) || mints {
+                continue;
+            }
+            if let Some((pat, off)) = direct.get(cap) {
+                diags.push(Diag {
+                    file: f.file.clone(),
+                    line: f.body_line + off,
+                    msg: format!(
+                        "fn `{}` uses {cap} (`{pat}`) but does not declare `needs {cap}`",
+                        f.name
+                    ),
+                    error: true,
+                });
+            } else {
+                // transitive: name a callee that requires it
+                let via = callees(f, &known)
+                    .into_iter()
+                    .find(|c| required.get(c).map(|r| r.contains(cap)).unwrap_or(false))
+                    .unwrap_or_else(|| "?".to_string());
+                diags.push(Diag {
+                    file: f.file.clone(),
+                    line: f.line,
+                    msg: format!(
+                        "fn `{}` transitively needs {cap} via `{via}` but does not declare `needs {cap}`",
+                        f.name
+                    ),
+                    error: true,
+                });
+            }
+        }
+    }
+
+    diags.sort_by_key(|a| (a.file.clone(), a.line));
+    let mut errors = 0;
+    for d in &diags {
+        let level = if d.error { "error" } else { "warning" };
+        if d.error {
+            errors += 1;
+        }
+        println!("{}:{}: {level}: {}", d.file.display(), d.line, d.msg);
+    }
+    println!(
+        "typedcaps-check: {} files, {} functions, {} errors, {} warnings",
+        files.len(),
+        all_fns.len(),
+        errors,
+        diags.len() - errors
+    );
+    if errors > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
