@@ -1,15 +1,14 @@
 //! typedcaps — Typed capabilities for Rust: declare what a function
 //! needs, prove what it does. Blood-inspired language features in
 //! plain Rust, using only `macro_rules!` and types. Zero dependencies,
-//! zero external crates, works offline in any cargo project via a path
-//! dependency:
+//! zero external crates, works offline in any Cargo project:
 //!
 //! ```toml
 //! [dependencies]
 //! typedcaps = "0.1"
 //! ```
 //!
-//! Four features:
+//! Features:
 //!
 //! 1. **Effects / capabilities** — zero-sized token types ([`Fs`],
 //!    [`Clock`], [`Host`], [`Net`], [`Env`]). A function declares what it
@@ -44,7 +43,9 @@
 //!   granted inside `provide!`, a token can be duplicated, stored, or
 //!   returned out of the scope. There is no linearity, revocation, or
 //!   attenuation (e.g. read-only vs. read-write `Fs`).
-//! * **No verification / model checking.** Refinements are runtime
+//! * **Verification is bounded.** [`verify!`] model-checks finite
+//!   declared-action models and [`prop_test!`] samples seeds; neither
+//!   proves arbitrary program properties. Refinements are runtime
 //!   checks at construction (plus const-eval for literals via
 //!   [`refinement_const!`]); the compiler does not prove predicates,
 //!   discharge proof obligations, or check that e.g. `Month::get() + 1`
@@ -81,33 +82,27 @@ macro_rules! capability {
 
 capability!(
     /// Capability: filesystem access.
-    Fs,
-    __provide_fs
+    Fs, __provide_fs
 );
 capability!(
     /// Capability: reading the wall clock / timers.
-    Clock,
-    __provide_clock
+    Clock, __provide_clock
 );
 capability!(
     /// Capability: host/OS interaction (process, hostname, ...).
-    Host,
-    __provide_host
+    Host, __provide_host
 );
 capability!(
     /// Capability: network access.
-    Net,
-    __provide_net
+    Net, __provide_net
 );
 capability!(
     /// Capability: reading environment variables / arguments.
-    Env,
-    __provide_env
+    Env, __provide_env
 );
 capability!(
     /// Capability: executing external processes.
-    Exec,
-    __provide_exec
+    Exec, __provide_exec
 );
 
 // Tokens are zero-sized: passing them costs nothing at runtime.
@@ -185,11 +180,23 @@ macro_rules! provide {
 /// Callers must pass the tokens, so forgetting one — or passing
 /// `Clock` where `Fs` is required — fails to compile. Inside the body
 /// the tokens are unnamed (`_`): the declaration is the contract.
-/// (If a body needs to forward a token to another `needs` function,
-/// write the plain signature by hand, e.g. `fn f(fs: Fs)` — the two
-/// forms interoperate because they expand to the same thing.)
+/// To forward a token to another `needs` function, name it:
+/// `needs fs: Fs` binds `fs` in the body (added in 0.1.1).
 #[macro_export]
 macro_rules! needs {
+    // named tokens: needs fs: Fs, net: Net [fails [E]] [-> Ret]
+    ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident : $ty:ty),* $(,)?)
+        needs $($bind:ident : $cap:ident),+ fails [$err:ty] -> $ret:ty $body:block) => {
+        $(#[$attr])* $vis fn $name($($arg : $ty,)* $($bind : $crate::$cap),*) -> Result<$ret, $err> $body
+    };
+    ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident : $ty:ty),* $(,)?)
+        needs $($bind:ident : $cap:ident),+ -> $ret:ty $body:block) => {
+        $(#[$attr])* $vis fn $name($($arg : $ty,)* $($bind : $crate::$cap),*) -> $ret $body
+    };
+    ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident : $ty:ty),* $(,)?)
+        needs $($bind:ident : $cap:ident),+ $body:block) => {
+        $(#[$attr])* $vis fn $name($($arg : $ty,)* $($bind : $crate::$cap),*) $body
+    };
     ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident : $ty:ty),* $(,)?)
         needs $($cap:ident),+ -> $ret:ty $body:block) => {
         $(#[$attr])* $vis fn $name($($arg : $ty,)* $(_ : $crate::$cap),*) -> $ret $body
@@ -478,11 +485,7 @@ impl Gen for bool {
 }
 impl Shrink for bool {
     fn shrink_candidates(&self) -> Vec<Self> {
-        if *self {
-            vec![false]
-        } else {
-            Vec::new()
-        }
+        if *self { vec![false] } else { Vec::new() }
     }
 }
 
@@ -494,11 +497,7 @@ impl Gen for char {
 }
 impl Shrink for char {
     fn shrink_candidates(&self) -> Vec<Self> {
-        if *self == 'a' {
-            Vec::new()
-        } else {
-            vec!['a']
-        }
+        if *self == 'a' { Vec::new() } else { vec!['a'] }
     }
 }
 
@@ -571,11 +570,7 @@ gen_shrink_tuple!(A, B, C, D);
 // itself is generic over any Gen+Shrink input type).
 impl<A: Shrink + Clone> Shrink for (A,) {
     fn shrink_candidates(&self) -> Vec<Self> {
-        self.0
-            .shrink_candidates()
-            .into_iter()
-            .map(|a| (a,))
-            .collect()
+        self.0.shrink_candidates().into_iter().map(|a| (a,)).collect()
     }
 }
 impl<A: Shrink + Clone, B: Shrink + Clone> Shrink for (A, B) {
@@ -603,18 +598,12 @@ impl<A: Shrink + Clone, B: Shrink + Clone, C: Shrink + Clone> Shrink for (A, B, 
             .into_iter()
             .map(|a| (a, self.1.clone(), self.2.clone()))
             .collect();
-        out.extend(
-            self.1
-                .shrink_candidates()
-                .into_iter()
-                .map(|b| (self.0.clone(), b, self.2.clone())),
-        );
-        out.extend(
-            self.2
-                .shrink_candidates()
-                .into_iter()
-                .map(|c| (self.0.clone(), self.1.clone(), c)),
-        );
+        out.extend(self.1.shrink_candidates().into_iter().map(|b| {
+            (self.0.clone(), b, self.2.clone())
+        }));
+        out.extend(self.2.shrink_candidates().into_iter().map(|c| {
+            (self.0.clone(), self.1.clone(), c)
+        }));
         out
     }
 }
@@ -766,17 +755,15 @@ pub type ViewBytes<'a> = &'a [u8];
 /// let s = longer("hi", "hello"); // no 'a anywhere
 /// ```
 pub fn longer<'a>(a: ViewStr<'a>, b: ViewStr<'a>) -> ViewStr<'a> {
-    if a.len() >= b.len() {
-        a
-    } else {
-        b
-    }
+    if a.len() >= b.len() { a } else { b }
 }
 
 /// Example: first element of a slice view, if any.
 pub fn first<'a, T>(xs: ViewSlice<'a, T>) -> Option<View<'a, T>> {
     xs.first()
 }
+
+pub mod fast;
 
 #[cfg(test)]
 mod tests {
@@ -793,12 +780,22 @@ mod tests {
 
     // pub variants of the macros must also expand.
     refinement!(pub TestMonth, u8, |v| (1..=12).contains(v));
-    const fn test_percent_ok(v: &u8) -> bool {
-        *v <= 100
-    }
+    const fn test_percent_ok(v: &u8) -> bool { *v <= 100 }
     refinement_const!(pub TestPercent, u8, test_percent_ok);
     needs! {
         pub fn test_needs_pub(x: u8) needs Fs, Clock -> u8 { x }
+    }
+
+    needs! {
+        fn inner_named(x: u8) needs fs: Fs -> u8 { let _ = fs; x + 1 }
+    }
+    needs! {
+        fn outer_named(x: u8) needs fs: Fs -> u8 { inner_named(x, fs) }
+    }
+
+    #[test]
+    fn named_tokens_forward() {
+        assert_eq!(provide!(fs: Fs => outer_named(41, fs)), 42);
     }
 
     #[test]
@@ -821,8 +818,8 @@ mod tests {
     #[test]
     fn shrinker_finds_threshold() {
         // x < 10 fails for x >= 10; smallest failing input is 10.
-        let failure =
-            run_property::<(u64,), _>(100, |(x,)| x < 10).expect_err("property should fail");
+        let failure = run_property::<(u64,), _>(100, |(x,)| x < 10)
+            .expect_err("property should fail");
         assert_eq!(failure.shrunk, (10,));
     }
 }
@@ -852,9 +849,7 @@ impl core::fmt::Display for Verdict {
                 f,
                 "COUNTEREXAMPLE shortest path ({} actions) init{} ({states} states explored)",
                 path.len(),
-                path.iter()
-                    .map(|a| format!(" --{a}-->"))
-                    .collect::<String>()
+                path.iter().map(|a| format!(" --{a}-->")).collect::<String>()
             ),
             Verdict::Unknown { states } => {
                 write!(f, "UNKNOWN bound exceeded after {states} states")
@@ -878,17 +873,19 @@ pub struct Action<S> {
 /// within `bound`. Does not prove: undeclared actions, interleavings
 /// inside an action, liveness, or model/program fidelity. State must
 /// be `Eq + Hash + Clone`; data-heavy state explodes combinatorially.
-pub fn verify_model<S, I>(init: S, actions: &[Action<S>], invariant: I, bound: usize) -> Verdict
+pub fn verify_model<S, I>(
+    init: S,
+    actions: &[Action<S>],
+    invariant: I,
+    bound: usize,
+) -> Verdict
 where
     S: Clone + Eq + core::hash::Hash,
     I: Fn(&S) -> bool,
 {
     use std::collections::{HashMap, HashSet, VecDeque};
     if !invariant(&init) {
-        return Verdict::Counterexample {
-            path: Vec::new(),
-            states: 1,
-        };
+        return Verdict::Counterexample { path: Vec::new(), states: 1 };
     }
     let mut seen: HashSet<S> = HashSet::new();
     let mut parent: HashMap<S, (S, &'static str)> = HashMap::new();
@@ -914,10 +911,7 @@ where
                         cur = prev.clone();
                     }
                     path.reverse();
-                    return Verdict::Counterexample {
-                        path,
-                        states: seen.len() + 1,
-                    };
+                    return Verdict::Counterexample { path, states: seen.len() + 1 };
                 }
                 seen.insert(next.clone());
                 queue.push_back(next);
@@ -1010,13 +1004,13 @@ mod verify_tests {
             init: Airlock { inner: false, outer: false, interlock },
             actions: [
                 "open_inner" => |s: &Airlock| (!s.inner && (!s.interlock || !s.outer))
-                    .then_some(Airlock { inner: true, ..*s }),
+                    .then(|| Airlock { inner: true, ..*s }),
                 "open_outer" => |s: &Airlock| (!s.outer && (!s.interlock || !s.inner))
-                    .then_some(Airlock { outer: true, ..*s }),
+                    .then(|| Airlock { outer: true, ..*s }),
                 "close_inner" => |s: &Airlock| s.inner
-                    .then_some(Airlock { inner: false, ..*s }),
+                    .then(|| Airlock { inner: false, ..*s }),
                 "close_outer" => |s: &Airlock| s.outer
-                    .then_some(Airlock { outer: false, ..*s }),
+                    .then(|| Airlock { outer: false, ..*s }),
             ],
             invariant: |s: &Airlock| !(s.inner && s.outer),
             bound: 100_000,
