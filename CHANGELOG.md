@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Checker qualified-path resolution: transitive caps propagate only
+  through scope-resolved callees (mod/impl/trait + file path);
+  ambiguous/generic bare names produce no edge. Ripgrep audit
+  7,470 -> 457 findings, direct counts unchanged.
+- `fast::count_substring_parallel` / `count_substring_file_parallel`
+  (parallel pread ranges, boundary-reconciled, identical results),
+  rarest-byte anchor + 3-byte Teddy-lite AVX2 prefilter, whole-buffer
+  AVX2 mask scan, 256KiB direct-read streaming. Beats ripgrep on
+  identical 50MB literal-count workload (see OSS_BENCHMARKS.md).
+- `fast::write_json_string`, `fast::csv_sum_column`,
+  `fast::parse_http_request_head` / `http_header`, `examples/count`.
 - Standard benchmark framework: `cargo run --release --example bench`
   (search/walk/JSON/hash/startup/binary; plain vs typedcaps vs fast;
   identical-output verification, interleaved rounds, min/median/p95,

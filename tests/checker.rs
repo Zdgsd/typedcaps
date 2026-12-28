@@ -67,3 +67,18 @@ fn net_exec_env_clock_caught() {
         assert!(out.contains(&format!("uses {cap}")), "{cap}: {out}");
     }
 }
+
+#[test]
+fn qualified_names_do_not_collide() {
+    let (ok, out) = check("good_qualified.rs");
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn qualified_dirty_callee_caught() {
+    let (ok, out) = check("bad_qualified.rs");
+    assert!(!ok);
+    assert!(out.contains("uses_dirty"), "{out}");
+    assert!(out.contains("dirty::load"), "{out}");
+    assert!(!out.contains("fn `uses_clean`"), "{out}");
+}

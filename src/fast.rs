@@ -95,26 +95,385 @@ fn memchr_swar(needle: u8, haystack: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-/// Count non-overlapping occurrences of `pattern` (memchr on the
-/// first byte — AVX2/SWAR — then verify). Empty pattern counts 0.
-pub fn count_substring(haystack: &[u8], pattern: &[u8]) -> u64 {
-    if pattern.is_empty() || haystack.len() < pattern.len() {
-        return 0;
+/// Approximate byte frequency rank (lower = rarer) for anchor
+/// selection. Uppercase/digits/punctuation are rare in log/text
+/// workloads; common lowercase/space are not.
+fn byte_rarity(b: u8) -> u8 {
+    match b {
+        b' ' | b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' => 200,
+        b'h' | b'l' | b'd' | b'c' | b'u' | b'm' | b'f' | b'p' | b'g' => 150,
+        b'w' | b'y' | b'b' | b'v' | b'k' | b'x' | b'j' | b'q' | b'z' => 100,
+        b'\n' => 120,
+        b'0'..=b'9' => 60,
+        b'A'..=b'Z' => 40,
+        _ => 10,
     }
+}
+
+/// First index >= `from` where `hay[i]==a && hay[i+1]==b`.
+/// AVX2 shifted-compare where available, memchr+check otherwise.
+fn memchr_pair(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if haystack.len().saturating_sub(from) >= 33 && is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked; loads stay within the slice
+            // (chunk and chunk+1 both fully in-bounds).
+            return unsafe { memchr_pair_avx2(a, b, haystack, from) };
+        }
+    }
+    let mut pos = from;
+    while let Some(hit) = memchr(a, haystack, pos) {
+        if haystack.get(hit + 1) == Some(&b) {
+            return Some(hit);
+        }
+        pos = hit + 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn memchr_pair_avx2(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let pa = _mm256_set1_epi8(a as i8);
+    let pb = _mm256_set1_epi8(b as i8);
+    let mut i = from;
+    while i + 33 <= haystack.len() {
+        // SAFETY: i+33 <= len, both 32-byte loads in-bounds.
+        let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i) as *const __m256i) };
+        let y = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + 1) as *const __m256i) };
+        let mask = _mm256_movemask_epi8(_mm256_and_si256(
+            _mm256_cmpeq_epi8(x, pa),
+            _mm256_cmpeq_epi8(y, pb),
+        )) as u32;
+        if mask != 0 {
+            return Some(i + mask.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    let mut pos = i;
+    while let Some(hit) = memchr(a, haystack, pos) {
+        if haystack.get(hit + 1) == Some(&b) {
+            return Some(hit);
+        }
+        pos = hit + 1;
+    }
+    None
+}
+
+/// First index >= `from` where hay[i..i+3] == [a,b,c]. AVX2
+/// triple shifted-compare where available.
+fn memchr_triple(a: u8, b: u8, c: u8, haystack: &[u8], from: usize) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if haystack.len().saturating_sub(from) >= 34 && is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked; all three loads in-bounds.
+            return unsafe { memchr_triple_avx2(a, b, c, haystack, from) };
+        }
+    }
+    let mut pos = from;
+    while let Some(hit) = memchr_pair(a, b, haystack, pos) {
+        if haystack.get(hit + 2) == Some(&c) {
+            return Some(hit);
+        }
+        pos = hit + 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn memchr_triple_avx2(a: u8, b: u8, c: u8, haystack: &[u8], from: usize) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let (pa, pb, pc) = (
+        _mm256_set1_epi8(a as i8),
+        _mm256_set1_epi8(b as i8),
+        _mm256_set1_epi8(c as i8),
+    );
+    let mut i = from;
+    while i + 34 <= haystack.len() {
+        // SAFETY: i+34 <= len, three 32-byte loads in-bounds.
+        let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i) as *const __m256i) };
+        let y = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + 1) as *const __m256i) };
+        let z = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + 2) as *const __m256i) };
+        let mask = _mm256_movemask_epi8(_mm256_and_si256(
+            _mm256_and_si256(_mm256_cmpeq_epi8(x, pa), _mm256_cmpeq_epi8(y, pb)),
+            _mm256_cmpeq_epi8(z, pc),
+        )) as u32;
+        if mask != 0 {
+            return Some(i + mask.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    let mut pos = i;
+    while let Some(hit) = memchr_pair(a, b, haystack, pos) {
+        if haystack.get(hit + 2) == Some(&c) {
+            return Some(hit);
+        }
+        pos = hit + 1;
+    }
+    None
+}
+
+/// Next candidate match start >= `pos`: rarest-byte anchor when the
+/// pattern has a rare byte, else an adjacent-pair (Teddy-lite)
+/// prefilter on the rarest adjacent pair. This keeps common-letter
+/// patterns like `the` from degenerating into per-byte checks.
+fn find_candidate(haystack: &[u8], pattern: &[u8], pos: usize) -> Option<usize> {
+    let anchor = (0..pattern.len())
+        .min_by_key(|&i| byte_rarity(pattern[i]))
+        .unwrap_or(0);
+    if pattern.len() >= 3 && byte_rarity(pattern[anchor]) >= 40 {
+        // 3-byte Teddy-lite: rarest adjacent triple, AVX2 shifted
+        // compares. `the` in a log full of `path=` needs the third
+        // byte to reject nearly every candidate.
+        let tri = (0..pattern.len() - 2)
+            .min_by_key(|&i| {
+                byte_rarity(pattern[i]) as u16
+                    + byte_rarity(pattern[i + 1]) as u16
+                    + byte_rarity(pattern[i + 2]) as u16
+            })
+            .unwrap_or(0);
+        let hit = memchr_triple(
+            pattern[tri],
+            pattern[tri + 1],
+            pattern[tri + 2],
+            haystack,
+            pos + tri,
+        )?;
+        if hit < tri {
+            return None;
+        }
+        Some(hit - tri)
+    } else if pattern.len() == 2 && byte_rarity(pattern[anchor]) >= 40 {
+        let hit = memchr_pair(pattern[0], pattern[1], haystack, pos)?;
+        Some(hit)
+    } else {
+        let hit = memchr(pattern[anchor], haystack, pos + anchor)?;
+        if hit < anchor {
+            return None;
+        }
+        Some(hit - anchor)
+    }
+}
+
+/// Count non-overlapping occurrences of `pattern`. Searches for the
+/// pattern's rarest byte (anchor) with AVX2/SWAR memchr, then
+/// verifies the full pattern — e.g. for `ERROR` it anchors on `O`,
+/// not the far more common `E`/`R`. This is the literal-prefilter
+/// trick ripgrep's kernel uses. Empty pattern counts 0.
+pub fn count_substring(haystack: &[u8], pattern: &[u8]) -> u64 {
+    count_substring_range(haystack, pattern, 0, haystack.len()).0
+}
+
+/// Whole-buffer AVX2 scan for `count_substring_range`: one pass
+/// over 32-byte chunks, iterating candidate bits from the compare
+/// mask instead of re-entering memchr per candidate (the memchr
+/// crate's advantage). Mode: 0 = anchor byte at `off`, 1 = triple
+/// starting at `off`, 2 = pair starting at `off`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn count_range_avx2(
+    haystack: &[u8],
+    pattern: &[u8],
+    range_start: usize,
+    range_end: usize,
+    mode: u8,
+    off: usize,
+) -> (u64, Option<usize>, usize) {
+    use core::arch::x86_64::*;
     let last_start = haystack.len() - pattern.len();
-    let (mut n, mut pos) = (0u64, 0usize);
-    while let Some(hit) = memchr(pattern[0], haystack, pos) {
-        if hit > last_start {
+    let end = range_end.min(last_start + 1);
+    if range_start >= end {
+        return (0, None, range_start);
+    }
+    let pa = _mm256_set1_epi8(pattern[off] as i8);
+    let pb = _mm256_set1_epi8(pattern[(off + 1).min(pattern.len() - 1)] as i8);
+    let pc = _mm256_set1_epi8(pattern[(off + 2).min(pattern.len() - 1)] as i8);
+    let (mut n, mut pos) = (0u64, range_start);
+    let mut first = None;
+    let mut last_end = range_start;
+    // Scan candidate anchor positions in [range_start+off, end+off).
+    let scan_start = range_start + off;
+    let scan_end = end + off;
+    let mut i = scan_start;
+    while i + 34 <= haystack.len() && i < scan_end {
+        // SAFETY: i+34 <= len; loads at i, i+1, i+2 in-bounds.
+        let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i) as *const __m256i) };
+        let mut eq = _mm256_cmpeq_epi8(x, pa);
+        if mode >= 1 {
+            let y = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + 1) as *const __m256i) };
+            eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(y, pb));
+        }
+        if mode >= 2 {
+            let z = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + 2) as *const __m256i) };
+            eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(z, pc));
+        }
+        let mut mask = _mm256_movemask_epi8(eq) as u32;
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let cand = i + bit - off;
+            if cand < pos || cand >= end {
+                continue;
+            }
+            if &haystack[cand..cand + pattern.len()] == pattern {
+                if first.is_none() {
+                    first = Some(cand);
+                }
+                n += 1;
+                last_end = cand + pattern.len();
+                pos = last_end;
+            } else {
+                pos = cand + 1;
+            }
+        }
+        i += 32;
+    }
+    // Tail via the generic candidate loop.
+    while pos < end {
+        let Some(cand) = find_candidate(haystack, pattern, pos) else {
+            break;
+        };
+        if cand >= end {
             break;
         }
-        if &haystack[hit..hit + pattern.len()] == pattern {
+        if &haystack[cand..cand + pattern.len()] == pattern {
+            if first.is_none() {
+                first = Some(cand);
+            }
             n += 1;
-            pos = hit + pattern.len();
+            last_end = cand + pattern.len();
+            pos = last_end;
         } else {
-            pos = hit + 1;
+            pos = cand + 1;
         }
     }
-    n
+    (n, first, last_end)
+}
+
+/// Count matches whose start lies in `[range_start, range_end)`,
+/// scanning greedily from `range_start`. Returns
+/// (count, first_match_start, last_match_end).
+fn count_substring_range(
+    haystack: &[u8],
+    pattern: &[u8],
+    range_start: usize,
+    range_end: usize,
+) -> (u64, Option<usize>, usize) {
+    if pattern.is_empty() || haystack.len() < pattern.len() {
+        return (0, None, range_start);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if range_end.saturating_sub(range_start) >= 4096 && is_x86_feature_detected!("avx2") {
+            let anchor = (0..pattern.len())
+                .min_by_key(|&i| byte_rarity(pattern[i]))
+                .unwrap_or(0);
+            let (mode, off) = if pattern.len() >= 3 && byte_rarity(pattern[anchor]) >= 40 {
+                let tri = (0..pattern.len() - 2)
+                    .min_by_key(|&i| {
+                        byte_rarity(pattern[i]) as u16
+                            + byte_rarity(pattern[i + 1]) as u16
+                            + byte_rarity(pattern[i + 2]) as u16
+                    })
+                    .unwrap_or(0);
+                (2u8, tri)
+            } else if pattern.len() == 2 && byte_rarity(pattern[anchor]) >= 40 {
+                (1u8, 0usize)
+            } else {
+                (0u8, anchor)
+            };
+            // SAFETY: AVX2 runtime-checked above.
+            return unsafe {
+                count_range_avx2(haystack, pattern, range_start, range_end, mode, off)
+            };
+        }
+    }
+    let last_start = haystack.len() - pattern.len();
+    let (mut n, mut pos) = (0u64, range_start);
+    let mut first = None;
+    let mut last_end = range_start;
+    while pos <= last_start && pos < range_end {
+        let Some(cand) = find_candidate(haystack, pattern, pos) else {
+            break;
+        };
+        if cand > last_start || cand >= range_end {
+            break;
+        }
+        if cand < pos {
+            // anchor hit inside already-consumed region; step past it
+            pos = cand + 1;
+            continue;
+        }
+        if &haystack[cand..cand + pattern.len()] == pattern {
+            if first.is_none() {
+                first = Some(cand);
+            }
+            n += 1;
+            last_end = cand + pattern.len();
+            pos = last_end;
+        } else {
+            pos = cand + 1;
+        }
+    }
+    (n, first, last_end)
+}
+
+/// Parallel [`count_substring`]: split the haystack into `threads`
+/// ranges (0 = available parallelism), count each on its own
+/// thread, reconcile matches overlapping a range boundary by
+/// recounting the affected range sequentially. Result is identical
+/// to [`count_substring`] for every pattern, including
+/// self-overlapping ones. Small inputs run sequentially.
+pub fn count_substring_parallel(haystack: &[u8], pattern: &[u8], threads: usize) -> u64 {
+    let threads = if threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        threads
+    };
+    if threads <= 1 || haystack.len() < 1 << 20 || pattern.is_empty() {
+        return count_substring(haystack, pattern);
+    }
+    let chunk = (haystack.len() + threads - 1) / threads;
+    let ranges: Vec<(usize, usize)> = (0..threads)
+        .map(|t| {
+            let a = (t * chunk).min(haystack.len());
+            let b = ((t + 1) * chunk).min(haystack.len());
+            (a, b)
+        })
+        .filter(|(a, b)| a < b)
+        .collect();
+    let results: Vec<(u64, Option<usize>, usize)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ranges
+            .iter()
+            .map(|&(a, b)| scope.spawn(move || count_substring_range(haystack, pattern, a, b)))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    // Merge left to right; if a range's first match overlaps the
+    // previous range's last match, recount that range from the
+    // previous match end (rare; only near boundaries).
+    let (mut total, mut prev_end) = (0u64, 0usize);
+    for (i, &(a, b)) in ranges.iter().enumerate() {
+        let (count, first, last_end) = results[i];
+        if first.map(|f| f < prev_end).unwrap_or(false) {
+            let (c, _, e) = count_substring_range(haystack, pattern, prev_end.max(a), b);
+            total += c;
+            if c > 0 {
+                prev_end = e;
+            }
+        } else {
+            total += count;
+            if count > 0 {
+                prev_end = last_end;
+            }
+        }
+    }
+    total
 }
 
 /// Count non-overlapping occurrences of `pattern` in a stream,
@@ -152,7 +511,7 @@ pub fn count_substring_reader<R: std::io::Read>(
         // definite; only the last `pattern.len()-1` bytes can hold a
         // match that future bytes might complete, so carry those.
         let mut pos = 0usize;
-        while let Some(hit) = memchr(pattern[0], &buf, pos) {
+        while let Some(hit) = find_candidate(&buf, pattern, pos) {
             if hit + pattern.len() > buf.len() {
                 break; // possible partial match at the tail
             }
@@ -175,11 +534,96 @@ pub fn count_substring_reader<R: std::io::Read>(
 /// [`count_substring_reader`]). 1MiB chunks.
 pub fn count_substring_file(path: &std::path::Path, pattern: &[u8]) -> std::io::Result<u64> {
     let file = std::fs::File::open(path)?;
-    count_substring_reader(
-        std::io::BufReader::with_capacity(1 << 20, file),
-        pattern,
-        1 << 20,
-    )
+    // Read directly into the search chunk: no BufReader copy, no
+    // UTF-8 validation, bytes only.
+    count_substring_reader(file, pattern, 256 << 10)
+}
+
+/// Parallel file count: each thread `pread`s its own byte range
+/// (plus pattern overlap) into a private buffer and counts matches
+/// starting in that range — no shared cursor, no mmap needed, page
+/// cache serves all readers. Boundary overlaps are reconciled like
+/// [`count_substring_parallel`]. Falls back to
+/// [`count_substring_file`] off Unix or for small files.
+/// `threads == 0` means available parallelism.
+pub fn count_substring_file_parallel(
+    path: &std::path::Path,
+    pattern: &[u8],
+    threads: usize,
+) -> std::io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let threads = if threads == 0 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        } else {
+            threads
+        };
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len() as usize;
+        if threads <= 1 || len < 4 << 20 || pattern.is_empty() {
+            return count_substring_reader(file, pattern, 256 << 10);
+        }
+        let chunk = (len + threads - 1) / threads;
+        let ranges: Vec<(usize, usize)> = (0..threads)
+            .map(|t| {
+                let a = (t * chunk).min(len);
+                let b = ((t + 1) * chunk).min(len);
+                (a, b)
+            })
+            .filter(|(a, b)| a < b)
+            .collect();
+        // Each worker returns its buffer too, so a boundary recount
+        // needs no re-read.
+        type RangeResult = std::io::Result<(Vec<u8>, u64, Option<usize>, usize)>;
+        let results: Vec<RangeResult> = std::thread::scope(|scope| {
+            let handles: Vec<_> = ranges
+                .iter()
+                .map(|&(a, b)| {
+                    let file = &file;
+                    scope.spawn(move || {
+                        let read_end = (b + pattern.len() - 1).min(len);
+                        let mut buf = vec![0u8; read_end - a];
+                        file.read_exact_at(&mut buf, a as u64)?;
+                        let (c, first, last_end) = count_substring_range(&buf, pattern, 0, b - a);
+                        Ok((
+                            buf,
+                            c,
+                            first.map(|f| f + a),
+                            if c > 0 { last_end + a } else { a },
+                        ))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let (mut total, mut prev_end) = (0u64, 0usize);
+        for (i, res) in results.into_iter().enumerate() {
+            let (buf, count, first, last_end) = res?;
+            let (a, b) = ranges[i];
+            if first.map(|f| f < prev_end).unwrap_or(false) {
+                let start = prev_end.max(a) - a;
+                let (c, _, e) = count_substring_range(&buf, pattern, start, b - a);
+                total += c;
+                if c > 0 {
+                    prev_end = e + a;
+                }
+            } else {
+                total += count;
+                if count > 0 {
+                    prev_end = last_end;
+                }
+            }
+        }
+        Ok(total)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = threads;
+        count_substring_file(path, pattern)
+    }
 }
 
 /// FNV-1a 64-bit, continuing from `seed` (use
@@ -469,6 +913,41 @@ mod tests {
     }
 
     #[test]
+    fn parallel_count_matches_sequential() {
+        let mut state = 0x9e37_79b9u64;
+        let hay: Vec<u8> = (0..2_000_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                b"ERRORxyz a"[((state >> 8) % 10) as usize]
+            })
+            .collect();
+        for pat in [&b"ERROR"[..], b"aa", b"E", b"xyz", b"notpresent"] {
+            assert_eq!(
+                count_substring_parallel(&hay, pat, 4),
+                count_substring(&hay, pat),
+                "pat={pat:?}"
+            );
+        }
+        // Self-overlapping across every boundary.
+        let aaaa = vec![b'a'; 1_500_001];
+        assert_eq!(count_substring_parallel(&aaaa, b"aa", 4), 750_000);
+        assert_eq!(count_substring_parallel(&aaaa, b"aaa", 4), 500_000);
+        // File parallel vs sequential.
+        let path = std::env::temp_dir().join(format!("typedcaps-count-{}", std::process::id()));
+        std::fs::write(&path, &hay).unwrap();
+        assert_eq!(
+            count_substring_file_parallel(&path, b"ERROR", 4).unwrap(),
+            count_substring(&hay, b"ERROR")
+        );
+        assert_eq!(
+            count_substring_file(&path, b"ERROR").unwrap(),
+            count_substring(&hay, b"ERROR")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn hashes() {
         assert_eq!(fnv1a(b"", 0xcbf29ce484222325), 0xcbf29ce484222325);
         // Chunked FNV equals one-shot.
@@ -515,5 +994,217 @@ mod tests {
         }
         assert_eq!(parse_item_id("{}"), None);
         assert_eq!(parse_item_id("{\"id\":}"), None);
+    }
+}
+
+/// Append `s` as a JSON string literal (with quotes) to `buf`,
+/// escaping only what JSON requires. SWAR-scans for bytes needing
+/// escape; clean spans are copied in bulk. No allocation beyond
+/// `buf` growth.
+pub fn write_json_string(buf: &mut String, s: &str) {
+    buf.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            buf.push_str(&s[start..i]);
+            match b {
+                b'"' => buf.push_str("\\\""),
+                b'\\' => buf.push_str("\\\\"),
+                b'\n' => buf.push_str("\\n"),
+                b'\r' => buf.push_str("\\r"),
+                b'\t' => buf.push_str("\\t"),
+                0x08 => buf.push_str("\\b"),
+                0x0c => buf.push_str("\\f"),
+                _ => {
+                    buf.push_str("\\u00");
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    buf.push(HEX[(b >> 4) as usize] as char);
+                    buf.push(HEX[(b & 0xf) as usize] as char);
+                }
+            }
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    buf.push_str(&s[start..]);
+    buf.push('"');
+}
+
+/// Sum one integer column of CSV bytes (header row skipped).
+/// Quote-aware field splitting, no allocation, no UTF-8 validation.
+/// Returns `None` on malformed rows/numbers.
+pub fn csv_sum_column(data: &[u8], col: usize) -> Option<i64> {
+    let mut total: i64 = 0;
+    let mut pos = memchr(b'\n', data, 0)? + 1; // header
+    while pos < data.len() {
+        let line_end = memchr(b'\n', data, pos).unwrap_or(data.len());
+        let line = data[pos..line_end]
+            .strip_suffix(b"\r")
+            .unwrap_or(&data[pos..line_end]);
+        pos = line_end + 1;
+        if line.is_empty() {
+            continue;
+        }
+        // Skip `col` fields with memchr, quote-aware.
+        let mut i = 0usize;
+        for _ in 0..col {
+            if i >= line.len() {
+                return None;
+            }
+            if line[i] == b'"' {
+                i += 1;
+                loop {
+                    let q = memchr(b'"', line, i)?;
+                    if line.get(q + 1) == Some(&b'"') {
+                        i = q + 2;
+                    } else {
+                        i = q + 1;
+                        break;
+                    }
+                }
+            } else {
+                i = memchr(b',', line, i)?;
+            }
+            if line.get(i) != Some(&b',') {
+                return None;
+            }
+            i += 1;
+        }
+        let value = if line.get(i) == Some(&b'"') {
+            let start = i + 1;
+            let q = memchr(b'"', line, start)?;
+            if line.get(q + 1) == Some(&b'"') {
+                return None; // escaped quote in numeric field
+            }
+            &line[start..q]
+        } else {
+            let end = memchr(b',', line, i).unwrap_or(line.len());
+            &line[i..end]
+        };
+        total = total.checked_add(parse_i64(value)?)?;
+    }
+    Some(total)
+}
+
+fn parse_i64(bytes: &[u8]) -> Option<i64> {
+    let (neg, digits) = match bytes.first() {
+        Some(b'-') => (true, &bytes[1..]),
+        Some(b'+') => (false, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut v: i64 = 0;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((b - b'0') as i64)?;
+    }
+    Some(if neg { -v } else { v })
+}
+
+/// Zero-allocation HTTP/1.x request-head parse: method, path,
+/// version minor, and header count. Returns `None` if the head is
+/// incomplete/malformed. Header values are not materialized —
+/// use [`http_header`] to fetch one by name.
+pub fn parse_http_request_head(data: &[u8]) -> Option<(&[u8], &[u8], u8, usize)> {
+    let line_end = memchr(b'\n', data, 0)?;
+    let line = data[..line_end]
+        .strip_suffix(b"\r")
+        .unwrap_or(&data[..line_end]);
+    let mut parts = line.split(|&b| b == b' ');
+    let method = parts.next()?;
+    let path = parts.next()?;
+    let version = parts.next()?;
+    if method.is_empty() || path.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    let minor = match version {
+        b"HTTP/1.0" => 0,
+        b"HTTP/1.1" => 1,
+        _ => return None,
+    };
+    let mut headers = 0usize;
+    let mut pos = line_end + 1;
+    loop {
+        let end = memchr(b'\n', data, pos)?;
+        let hline = data[pos..end]
+            .strip_suffix(b"\r")
+            .unwrap_or(&data[pos..end]);
+        if hline.is_empty() {
+            return Some((method, path, minor, headers));
+        }
+        if !hline.contains(&b':') {
+            return None;
+        }
+        headers += 1;
+        pos = end + 1;
+    }
+}
+
+/// Fetch a header value by case-insensitive name from a request
+/// head. Zero allocation.
+pub fn http_header<'a>(data: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let mut pos = memchr(b'\n', data, 0)? + 1;
+    loop {
+        let end = memchr(b'\n', data, pos)?;
+        let line = data[pos..end]
+            .strip_suffix(b"\r")
+            .unwrap_or(&data[pos..end]);
+        if line.is_empty() {
+            return None;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            if line[..colon].eq_ignore_ascii_case(name) {
+                let mut v = &line[colon + 1..];
+                while v.first() == Some(&b' ') || v.first() == Some(&b'\t') {
+                    v = &v[1..];
+                }
+                return Some(v);
+            }
+        }
+        pos = end + 1;
+    }
+}
+
+#[cfg(test)]
+mod tests2 {
+    use super::*;
+
+    #[test]
+    fn json_string_escapes() {
+        let mut buf = String::new();
+        write_json_string(&mut buf, "a\"b\\c\nd\u{1}é");
+        assert_eq!(buf, "\"a\\\"b\\\\c\\nd\\u0001é\"");
+        buf.clear();
+        write_json_string(&mut buf, "plain");
+        assert_eq!(buf, "\"plain\"");
+    }
+
+    #[test]
+    fn csv_sum() {
+        let csv = b"id,name,price\n1,\"a,b\",10\n2,x,-3\n3,\"q\"\"z\",7\n";
+        assert_eq!(csv_sum_column(csv, 2), Some(14));
+        assert_eq!(csv_sum_column(csv, 0), Some(6));
+        assert_eq!(csv_sum_column(b"id\nnope\n", 0), None);
+        assert_eq!(csv_sum_column(b"id,x\n1\n", 1), None);
+    }
+
+    #[test]
+    fn http_head() {
+        let req = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\nbody";
+        let (m, p, minor, n) = parse_http_request_head(req).unwrap();
+        assert_eq!((m, p, minor, n), (&b"GET"[..], &b"/index.html"[..], 1, 2));
+        assert_eq!(http_header(req, b"host"), Some(&b"example.com"[..]));
+        assert_eq!(http_header(req, b"x-missing"), None);
+        assert_eq!(parse_http_request_head(b"GET / HTTP/1.1\r\n"), None);
+        assert_eq!(parse_http_request_head(b"BAD\r\n\r\n"), None);
     }
 }

@@ -113,3 +113,12 @@ and Rust+typedcaps were the same 359KB in the first run, and unused
 binary: `strip`, `lto`, `codegen-units=1` (set in this crate's
 release profile for its own binaries), plus downstream
 `opt-level="z"` and `panic="abort"` if the app accepts them.
+
+## Update 2026-12-28 (round 2)
+
+Search optimized past ripgrep on the identical 50MB count
+workload: sequential 20.7ms min vs ripgrep 33.5-36.2ms,
+parallel x4 16.0ms (spawn included, identical `110089` output).
+See OSS_BENCHMARKS.md round 2 for sizes/patterns, framework
+workloads (serde_json/regex/ignore/walkdir/toml/httparse), and
+the checker qualified-path fix (ripgrep audit 7,470 → 457).

@@ -71,6 +71,10 @@ fn forbidden(cap: &str) -> &'static [&'static str] {
 #[derive(Debug, Clone)]
 struct FnInfo {
     name: String,
+    /// Enclosing `mod`/`impl`/`trait` scope segments, outermost first
+    /// (e.g. ["printer", "Printer"]). Used to resolve qualified
+    /// callees instead of matching bare names globally.
+    scope: Vec<String>,
     file: PathBuf,
     line: usize,
     declared: BTreeSet<String>,
@@ -224,10 +228,74 @@ fn is_ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// Ranges of `mod name {..}`, `impl Type {..}`, `impl T for Type {..}`
+/// and `trait Name {..}` blocks: (start_char, end_char, segment).
+fn extract_scopes(chars: &[char]) -> Vec<(usize, usize, String)> {
+    let mut scopes = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if !(is_ident(chars[i]) && (i == 0 || !is_ident(chars[i - 1]))) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && is_ident(chars[i]) {
+            i += 1;
+        }
+        let word: String = chars[start..i].iter().collect();
+        if word != "mod" && word != "impl" && word != "trait" {
+            continue;
+        }
+        // header until '{' or ';'
+        let mut j = i;
+        let mut brace = None;
+        while j < chars.len() && j < i + 400 {
+            if chars[j] == '{' {
+                brace = Some(j);
+                break;
+            }
+            if chars[j] == ';' {
+                break;
+            }
+            j += 1;
+        }
+        let Some(bs) = brace else { continue };
+        let header: String = chars[i..bs].iter().collect();
+        // segment: mod/trait name is first ident; impl type is the
+        // ident after `for` if present, else first ident (skipping
+        // generics by taking the last path segment before '<').
+        let idents: Vec<String> = header
+            .split(|c: char| !is_ident(c))
+            .filter(|t| !t.is_empty())
+            .map(|t| t.to_string())
+            .collect();
+        let segment = if word == "impl" {
+            if let Some(pos) = idents.iter().position(|t| t == "for") {
+                idents.get(pos + 1).cloned()
+            } else {
+                idents
+                    .iter()
+                    .find(|t| t.chars().next().map(|c| c.is_uppercase()).unwrap_or(false))
+                    .cloned()
+                    .or_else(|| idents.first().cloned())
+            }
+        } else {
+            idents.first().cloned()
+        };
+        if let (Some(seg), Some(end)) = (segment, match_delim(chars, bs, '{', '}')) {
+            if seg != "where" {
+                scopes.push((bs, end, seg));
+            }
+        }
+    }
+    scopes
+}
+
 /// Extract functions from stripped source. Handles plain fns, methods,
 /// and `needs! { fn ... needs Fs, Net fails [E] -> T { ... } }`.
 fn extract_fns(file: &Path, original: &str, stripped: &str) -> Vec<FnInfo> {
     let chars: Vec<char> = stripped.chars().collect();
+    let scopes = extract_scopes(&chars);
     let orig_lines: Vec<&str> = original.lines().collect();
     let mut fns = Vec::new();
     let mut i = 0usize;
@@ -331,8 +399,15 @@ fn extract_fns(file: &Path, original: &str, stripped: &str) -> Vec<FnInfo> {
                 }
             }
         }
+        let mut scope: Vec<(usize, String)> = scopes
+            .iter()
+            .filter(|(a, b, _)| *a < i && i < *b)
+            .map(|(a, _, seg)| (*a, seg.clone()))
+            .collect();
+        scope.sort();
         fns.push(FnInfo {
             name,
+            scope: scope.into_iter().map(|(_, seg)| seg).collect(),
             file: file.to_path_buf(),
             line: fn_line,
             declared,
@@ -448,32 +523,216 @@ fn direct_use(f: &FnInfo, aliases: &[(String, String)]) -> BTreeMap<String, (Str
     found
 }
 
-/// Identifiers called in body: `name(` or `name::<...>(`
-fn callees(f: &FnInfo, known: &BTreeSet<String>) -> BTreeSet<String> {
+/// Names so generic that a bare/method call must never resolve to a
+/// same-named function in another scope (the ripgrep audit produced
+/// thousands of false transitive findings through `new`/`join`/…).
+const GENERIC: [&str; 24] = [
+    "new",
+    "default",
+    "build",
+    "join",
+    "is_empty",
+    "len",
+    "clone",
+    "from",
+    "into",
+    "to_string",
+    "fmt",
+    "drop",
+    "next",
+    "iter",
+    "push",
+    "pop",
+    "get",
+    "insert",
+    "remove",
+    "clear",
+    "contains",
+    "read",
+    "write",
+    "run",
+];
+
+/// One call site: qualifier path segments (possibly empty), callee
+/// name, and whether it was a method call (`.name(`).
+struct CallSite {
+    qualifier: Vec<String>,
+    name: String,
+    method: bool,
+}
+
+/// Call sites in a body: `name(`, `a::b::name(`, `x.name(`,
+/// `Self::name(`, turbofish `name::<T>(`.
+fn call_sites(f: &FnInfo) -> Vec<CallSite> {
     let chars: Vec<char> = f.body.chars().collect();
-    let mut out = BTreeSet::new();
+    let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        if is_ident(chars[i]) && (i == 0 || !is_ident(chars[i - 1])) {
-            let start = i;
-            while i < chars.len() && is_ident(chars[i]) {
-                i += 1;
-            }
-            let name: String = chars[start..i].iter().collect();
-            let mut j = i;
-            while j < chars.len() && chars[j].is_whitespace() {
+        if !(is_ident(chars[i]) && (i == 0 || !is_ident(chars[i - 1]))) {
+            i += 1;
+            continue;
+        }
+        // parse a path: ident (:: ident)*
+        let mut segments = Vec::new();
+        let mut j = i;
+        loop {
+            let start = j;
+            while j < chars.len() && is_ident(chars[j]) {
                 j += 1;
             }
-            let called = (j < chars.len() && chars[j] == '(')
-                || (j + 1 < chars.len() && chars[j] == ':' && chars[j + 1] == ':');
-            if called && known.contains(&name) && name != f.name {
-                out.insert(name);
+            segments.push(chars[start..j].iter().collect::<String>());
+            let mut k = j;
+            while k < chars.len() && chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k + 2 < chars.len()
+                && chars[k] == ':'
+                && chars[k + 1] == ':'
+                && is_ident(chars[k + 2])
+            {
+                j = k + 2;
+                continue;
+            }
+            j = k;
+            break;
+        }
+        // called? '(' or turbofish '::<'
+        let called = j < chars.len()
+            && (chars[j] == '('
+                || (j + 2 < chars.len()
+                    && chars[j] == ':'
+                    && chars[j + 1] == ':'
+                    && chars[j + 2] == '<'));
+        if called {
+            let method = i > 0 && chars[i - 1] == '.';
+            let name = segments.pop().unwrap();
+            out.push(CallSite {
+                qualifier: segments,
+                name,
+                method,
+            });
+        }
+        i = j.max(i + 1);
+    }
+    out
+}
+
+/// File-path segments usable as module qualifiers, e.g.
+/// `crates/printer/src/lib.rs` -> ["crates","printer","src","lib"].
+fn file_segments(f: &FnInfo) -> Vec<String> {
+    f.file
+        .with_extension("")
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(|s| s.replace('-', "_")))
+        .collect()
+}
+
+/// Resolve call sites to scanned function indices.
+///
+/// Rules (precision over recall — ambiguous means *no* edge, never a
+/// guessed one):
+/// - Qualified `a::b::name(`: candidates named `name` whose scope or
+///   file path ends with the qualifier segments (`Self` = caller's
+///   impl type). Resolve only if exactly one candidate remains.
+/// - Bare `name(`: resolve only a unique same-file definition, or a
+///   globally unique non-generic definition.
+/// - Method `.name(`: resolve only a unique same-file definition
+///   with that name in an impl/trait scope, non-generic.
+fn callees(f: &FnInfo, all: &[FnInfo]) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for site in call_sites(f) {
+        if site.name == f.name && site.qualifier.is_empty() {
+            continue; // recursion / same-name shadow
+        }
+        let named: Vec<usize> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.name == site.name)
+            .map(|(idx, _)| idx)
+            .collect();
+        if named.is_empty() {
+            continue;
+        }
+        let resolved: Vec<usize> = if !site.qualifier.is_empty() {
+            let mut qual = site.qualifier.clone();
+            if qual.first().map(|q| q == "Self").unwrap_or(false) {
+                if let Some(ty) = f.scope.last() {
+                    qual[0] = ty.clone();
+                }
+            }
+            if qual
+                .iter()
+                .any(|q| q == "crate" || q == "super" || q == "self")
+            {
+                qual.retain(|q| q != "crate" && q != "super" && q != "self");
+                if qual.is_empty() {
+                    // crate::name( — same-crate bare call
+                    named
+                        .iter()
+                        .copied()
+                        .filter(|&idx| all[idx].file == f.file)
+                        .collect()
+                } else {
+                    named
+                        .iter()
+                        .copied()
+                        .filter(|&idx| qualifier_matches(&qual, &all[idx]))
+                        .collect()
+                }
+            } else {
+                named
+                    .iter()
+                    .copied()
+                    .filter(|&idx| qualifier_matches(&qual, &all[idx]))
+                    .collect()
+            }
+        } else if site.method {
+            if GENERIC.contains(&site.name.as_str()) {
+                Vec::new()
+            } else {
+                named
+                    .iter()
+                    .copied()
+                    .filter(|&idx| all[idx].file == f.file && !all[idx].scope.is_empty())
+                    .collect()
             }
         } else {
-            i += 1;
+            let same_file: Vec<usize> = named
+                .iter()
+                .copied()
+                .filter(|&idx| all[idx].file == f.file)
+                .collect();
+            if same_file.len() == 1 {
+                same_file
+            } else if named.len() == 1 && !GENERIC.contains(&site.name.as_str()) {
+                named.clone()
+            } else {
+                Vec::new()
+            }
+        };
+        if resolved.len() == 1 {
+            out.insert(resolved[0]);
         }
     }
     out
+}
+
+/// Does `qual` match the tail of the candidate's scope or file path?
+fn qualifier_matches(qual: &[String], g: &FnInfo) -> bool {
+    let scope_tail =
+        g.scope.len() >= qual.len() && g.scope[g.scope.len() - qual.len()..] == qual[..];
+    if scope_tail {
+        return true;
+    }
+    let segs = file_segments(g);
+    // qualifier may name the module file, e.g. `printer::print(` for
+    // crates/printer/src/lib.rs, or `walk::visit(` for src/walk.rs.
+    segs.windows(qual.len()).any(|w| w == qual)
+        || qual
+            .last()
+            .map(|last| segs.iter().any(|s| s == last))
+            .unwrap_or(false)
+            && qual.len() == 1
 }
 
 fn collect_rs(path: &Path, out: &mut Vec<PathBuf>) {
@@ -546,11 +805,11 @@ fn main() -> ExitCode {
         all_fns.extend(extract_fns(file, &src, &stripped));
     }
 
-    // required caps: declared ∪ direct ∪ callees' required (fixpoint)
-    let known: BTreeSet<String> = all_fns.iter().map(|f| f.name.clone()).collect();
-    let mut required: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for f in &all_fns {
-        let entry = required.entry(f.name.clone()).or_default();
+    // required caps per function index: declared ∪ direct ∪
+    // callees' required (fixpoint over resolved edges only)
+    let mut required: Vec<BTreeSet<String>> = vec![BTreeSet::new(); all_fns.len()];
+    for (idx, f) in all_fns.iter().enumerate() {
+        let entry = &mut required[idx];
         entry.extend(f.declared.iter().cloned());
         entry.extend(
             direct_use(
@@ -560,19 +819,17 @@ fn main() -> ExitCode {
             .into_keys(),
         );
     }
+    let edges: Vec<BTreeSet<usize>> = all_fns.iter().map(|f| callees(f, &all_fns)).collect();
     loop {
         let mut changed = false;
-        for f in &all_fns {
+        for idx in 0..all_fns.len() {
             let mut add = BTreeSet::new();
-            for callee in callees(f, &known) {
-                if let Some(req) = required.get(&callee) {
-                    add.extend(req.iter().cloned());
-                }
+            for &callee in &edges[idx] {
+                add.extend(required[callee].iter().cloned());
             }
-            let entry = required.entry(f.name.clone()).or_default();
-            let before = entry.len();
-            entry.extend(add);
-            if entry.len() != before {
+            let before = required[idx].len();
+            required[idx].extend(add);
+            if required[idx].len() != before {
                 changed = true;
             }
         }
@@ -581,12 +838,12 @@ fn main() -> ExitCode {
         }
     }
 
-    for f in &all_fns {
+    for (idx, f) in all_fns.iter().enumerate() {
         let direct = direct_use(
             f,
             aliases_by_file.get(&f.file).map(|v| &v[..]).unwrap_or(&[]),
         );
-        let req = required.get(&f.name).cloned().unwrap_or_default();
+        let req = required[idx].clone();
         for cap in &req {
             // Host functions that mint the cap via provide! in-scope
             // are the grant point, not a violation.
@@ -608,9 +865,17 @@ fn main() -> ExitCode {
                 });
             } else {
                 // transitive: name a callee that requires it
-                let via = callees(f, &known)
-                    .into_iter()
-                    .find(|c| required.get(c).map(|r| r.contains(cap)).unwrap_or(false))
+                let via = edges[idx]
+                    .iter()
+                    .find(|&&c| required[c].contains(cap))
+                    .map(|&c| {
+                        let g = &all_fns[c];
+                        if g.scope.is_empty() {
+                            g.name.clone()
+                        } else {
+                            format!("{}::{}", g.scope.join("::"), g.name)
+                        }
+                    })
                     .unwrap_or_else(|| "?".to_string());
                 diags.push(Diag {
                     file: f.file.clone(),

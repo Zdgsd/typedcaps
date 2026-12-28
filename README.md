@@ -185,7 +185,7 @@ that is a rustc-driver project, not a macro project.
 ## Run
 
 ```sh
-cargo test --offline                 # 15 lib + 6 checker + doctests
+cargo test --offline                 # 19 lib + 8 checker + doctests
 ./check_compile_fail.sh              # 3 compile-fail proofs
 cargo run --offline --example agent_api
 cargo run --release --offline --example bench          # standard benchmark suite
