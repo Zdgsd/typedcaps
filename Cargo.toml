@@ -1,16 +1,8 @@
 [package]
 name = "typedcaps"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
-rust-version = "1.70"
-description = "Typed capabilities for Rust: declare what a function needs, prove what it does. Effects, refinement types, property tests and model checking with zero dependencies."
+description = "Typed capabilities for Rust: declare what a function needs, prove what it does."
 license = "MIT"
-repository = "https://github.com/crabbyfiles/typedcaps"
-homepage = "https://github.com/crabbyfiles/typedcaps"
-documentation = "https://docs.rs/typedcaps"
-readme = "README.md"
-keywords = ["capabilities", "effects", "refinement-types", "property-testing", "model-checking"]
-categories = ["development-tools::testing", "rust-patterns"]
-exclude = ["/.github"]
 
 [dependencies]
