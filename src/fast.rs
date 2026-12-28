@@ -260,6 +260,432 @@ unsafe fn memchr_triple_avx2(a: u8, b: u8, c: u8, haystack: &[u8], from: usize) 
     None
 }
 
+/// Teddy prefilter (BurntSushi's design, as used by ripgrep's
+/// aho-corasick kernel): for each of `k` byte positions, two
+/// 16-entry nibble tables map a byte's low/high nibble to a bitmask
+/// of patterns that can match there. One `pshufb` per nibble per
+/// position, ANDed together, yields candidate positions for up to
+/// 8 patterns at once — including case-insensitive variants, which
+/// shifted-compare cannot express. Candidates are always verified
+/// against the full pattern(s), so false positives cost time only.
+#[cfg(target_arch = "x86_64")]
+pub(crate) struct Teddy {
+    // lo[j]/hi[j]: 32-byte tables (16 entries duplicated per lane)
+    lo: [[u8; 32]; 3],
+    hi: [[u8; 32]; 3],
+    k: usize,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Teddy {
+    /// Build for `patterns` (1..=8, non-empty), checking `k` bytes
+    /// starting at `off` in each pattern. `ci` adds ASCII case
+    /// variants of each checked byte.
+    pub(crate) fn new(patterns: &[&[u8]], off: usize, k: usize, ci: bool) -> Option<Teddy> {
+        if patterns.is_empty() || patterns.len() > 8 || k == 0 || k > 3 {
+            return None;
+        }
+        if patterns.iter().any(|p| p.len() < off + k) {
+            return None;
+        }
+        let mut lo = [[0u8; 32]; 3];
+        let mut hi = [[0u8; 32]; 3];
+        for (pi, p) in patterns.iter().enumerate() {
+            // 0x80 flag so movemask sees candidate bytes
+            let bit = (1u8 << pi) | 0x80;
+            for j in 0..k {
+                let b = p[off + j];
+                let variants = if ci && b.is_ascii_alphabetic() {
+                    [b.to_ascii_lowercase(), b.to_ascii_uppercase()]
+                } else {
+                    [b, b]
+                };
+                for v in variants {
+                    lo[j][(v & 0x0f) as usize] |= bit;
+                    lo[j][16 + (v & 0x0f) as usize] |= bit;
+                    hi[j][(v >> 4) as usize] |= bit;
+                    hi[j][16 + (v >> 4) as usize] |= bit;
+                }
+            }
+        }
+        Some(Teddy { lo, hi, k })
+    }
+
+    /// Candidate mask for the 32 bytes at `i` (pattern byte `off+j`
+    /// read at `i+j`). Caller guarantees `i + 32 + k - 1 <= len`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn mask_at(&self, ptr: *const u8, i: usize) -> u32 {
+        use core::arch::x86_64::*;
+        let nib = _mm256_set1_epi8(0x0f);
+        let mut acc = _mm256_set1_epi8(-1);
+        for j in 0..self.k {
+            // SAFETY: caller bounds; tables are 32-byte arrays.
+            let chunk = unsafe { _mm256_loadu_si256(ptr.add(i + j) as *const __m256i) };
+            let lo_t = unsafe { _mm256_loadu_si256(self.lo[j].as_ptr() as *const __m256i) };
+            let hi_t = unsafe { _mm256_loadu_si256(self.hi[j].as_ptr() as *const __m256i) };
+            let lo = _mm256_shuffle_epi8(lo_t, _mm256_and_si256(chunk, nib));
+            let hi = _mm256_shuffle_epi8(hi_t, _mm256_and_si256(_mm256_srli_epi16(chunk, 4), nib));
+            acc = _mm256_and_si256(acc, _mm256_and_si256(lo, hi));
+        }
+        _mm256_movemask_epi8(acc) as u32
+    }
+}
+
+#[inline]
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
+fn word_ok_at(data: &[u8], s: usize, e: usize) -> bool {
+    (s == 0 || !is_word(data[s - 1])) && (e >= data.len() || !is_word(data[e]))
+}
+
+/// Verify `pat` at `cand` (masked u64 compare when it fits).
+#[inline]
+fn verify_at(data: &[u8], cand: usize, pat: &[u8], ci: bool) -> bool {
+    if cand + pat.len() > data.len() {
+        return false;
+    }
+    let slice = &data[cand..cand + pat.len()];
+    if ci {
+        slice.eq_ignore_ascii_case(pat)
+    } else if pat.len() <= 8 && cand + 8 <= data.len() {
+        let mask = if pat.len() == 8 {
+            u64::MAX
+        } else {
+            (1u64 << (pat.len() * 8)) - 1
+        };
+        let mut pb = [0u8; 8];
+        pb[..pat.len()].copy_from_slice(pat);
+        let want = u64::from_le_bytes(pb) & mask;
+        let got = u64::from_le_bytes(data[cand..cand + 8].try_into().unwrap()) & mask;
+        got == want
+    } else {
+        slice == pat
+    }
+}
+
+/// Whole-buffer literal span scan: one AVX2 pass over 128-byte
+/// unrolled blocks, iterating candidate bits from the prefilter
+/// mask (Teddy for case-insensitive, shifted-compare triple /
+/// rarest-byte anchor otherwise) instead of re-entering a memchr
+/// search per candidate. Returns `None` when AVX2 is unavailable
+/// or the pattern is empty, so callers keep their fallback.
+pub(crate) fn find_literal_spans(
+    data: &[u8],
+    pat: &[u8],
+    ci: bool,
+    word: bool,
+    first_only: bool,
+) -> Option<Vec<(usize, usize)>> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !pat.is_empty() && data.len() >= 64 && is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime-checked; loads in-bounds below.
+            return Some(unsafe { find_literal_spans_avx2(data, pat, ci, word, first_only) });
+        }
+    }
+    let _ = (data, pat, ci, word, first_only);
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_literal_spans_avx2(
+    data: &[u8],
+    pat: &[u8],
+    ci: bool,
+    word: bool,
+    first_only: bool,
+) -> Vec<(usize, usize)> {
+    use core::arch::x86_64::*;
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    if data.len() < pat.len() {
+        return out;
+    }
+    let last = data.len() - pat.len();
+    // Prefilter choice: (offset of checked bytes, teddy?)
+    let anchor = (0..pat.len())
+        .min_by_key(|&i| byte_rarity(pat[i]))
+        .unwrap_or(0);
+    let tri = if pat.len() >= 3 {
+        (0..pat.len() - 2)
+            .min_by_key(|&i| {
+                byte_rarity(pat[i]) as u16
+                    + byte_rarity(pat[i + 1]) as u16
+                    + byte_rarity(pat[i + 2]) as u16
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    // mode: 0 = anchor byte, 1 = shifted triple, 2 = teddy (ci)
+    let (mode, off, teddy) = if ci {
+        let k = pat.len().min(3);
+        let off = if pat.len() >= 3 { tri } else { 0 };
+        (2u8, off, Teddy::new(&[pat], off, k, true))
+    } else if pat.len() >= 3 && byte_rarity(pat[anchor]) >= 40 {
+        (1u8, tri, None)
+    } else {
+        (0u8, anchor, None)
+    };
+    let pa = _mm256_set1_epi8(pat[off] as i8);
+    let pb = _mm256_set1_epi8(pat[(off + 1).min(pat.len() - 1)] as i8);
+    let pc = _mm256_set1_epi8(pat[(off + 2).min(pat.len() - 1)] as i8);
+    let ptr = data.as_ptr();
+    let scan_end = last + off + 1; // candidate checked-byte positions < scan_end
+    let mut pos = 0usize; // next match start allowed
+    let mut i = off;
+    // 128-byte unrolled main loop with software prefetch ahead.
+    while i + 128 + 2 < data.len() && i < scan_end {
+        // SAFETY: i+130 < len; prefetch is a hint, any address ok.
+        unsafe { _mm_prefetch(ptr.add(i + 1024) as *const i8, _MM_HINT_T0) };
+        let mut masks = [0u32; 4];
+        for (blk, m) in masks.iter_mut().enumerate() {
+            let at = i + blk * 32;
+            *m = match mode {
+                2 => match &teddy {
+                    // SAFETY: at+32+k-1 <= i+96+32+2 < len.
+                    Some(t) => unsafe { t.mask_at(ptr, at) },
+                    None => 0,
+                },
+                _ => {
+                    // SAFETY: at+34 <= i+130 < len.
+                    let x = unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) };
+                    let mut eq = _mm256_cmpeq_epi8(x, pa);
+                    if mode == 1 {
+                        let y = unsafe { _mm256_loadu_si256(ptr.add(at + 1) as *const __m256i) };
+                        let z = unsafe { _mm256_loadu_si256(ptr.add(at + 2) as *const __m256i) };
+                        eq = _mm256_and_si256(
+                            eq,
+                            _mm256_and_si256(_mm256_cmpeq_epi8(y, pb), _mm256_cmpeq_epi8(z, pc)),
+                        );
+                    }
+                    _mm256_movemask_epi8(eq) as u32
+                }
+            };
+        }
+        for (blk, mut mask) in masks.into_iter().enumerate() {
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let cand = i + blk * 32 + bit - off;
+                if cand < pos || cand > last {
+                    continue;
+                }
+                if verify_at(data, cand, pat, ci)
+                    && (!word || word_ok_at(data, cand, cand + pat.len()))
+                {
+                    out.push((cand, cand + pat.len()));
+                    if first_only {
+                        return out;
+                    }
+                    pos = cand + pat.len();
+                } else if cand >= pos {
+                    pos = cand + 1;
+                }
+            }
+        }
+        i += 128;
+    }
+    // Tail: 32-byte blocks, then scalar candidates via memchr.
+    while i + 34 <= data.len() && i < scan_end {
+        let mut mask = match mode {
+            2 => match &teddy {
+                // SAFETY: i+34 <= len covers k<=3.
+                Some(t) => unsafe { t.mask_at(ptr, i) },
+                None => 0,
+            },
+            _ => {
+                // SAFETY: i+34 <= len.
+                let x = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+                let mut eq = _mm256_cmpeq_epi8(x, pa);
+                if mode == 1 {
+                    let y = unsafe { _mm256_loadu_si256(ptr.add(i + 1) as *const __m256i) };
+                    let z = unsafe { _mm256_loadu_si256(ptr.add(i + 2) as *const __m256i) };
+                    eq = _mm256_and_si256(
+                        eq,
+                        _mm256_and_si256(_mm256_cmpeq_epi8(y, pb), _mm256_cmpeq_epi8(z, pc)),
+                    );
+                }
+                _mm256_movemask_epi8(eq) as u32
+            }
+        };
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let cand = i + bit - off;
+            if cand < pos || cand > last {
+                continue;
+            }
+            if verify_at(data, cand, pat, ci) && (!word || word_ok_at(data, cand, cand + pat.len()))
+            {
+                out.push((cand, cand + pat.len()));
+                if first_only {
+                    return out;
+                }
+                pos = cand + pat.len();
+            } else if cand >= pos {
+                pos = cand + 1;
+            }
+        }
+        i += 32;
+    }
+    // Remaining starts: direct check (at most ~34+pat.len()).
+    let mut cand = pos.max(i.saturating_sub(off));
+    while cand <= last {
+        if verify_at(data, cand, pat, ci) && (!word || word_ok_at(data, cand, cand + pat.len())) {
+            out.push((cand, cand + pat.len()));
+            if first_only {
+                return out;
+            }
+            cand += pat.len();
+        } else {
+            cand += 1;
+        }
+    }
+    out
+}
+
+/// Multi-literal span scan in one Teddy pass (up to 8 patterns):
+/// leftmost match wins, alternation order breaks ties at a start,
+/// non-overlapping. `None` when AVX2 is unavailable or there are
+/// more than 8 / empty patterns (caller keeps its fallback).
+pub(crate) fn find_multi_literal_spans(
+    data: &[u8],
+    pats: &[&[u8]],
+    word: bool,
+    first_only: bool,
+) -> Option<Vec<(usize, usize)>> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !pats.is_empty()
+            && pats.len() <= 8
+            && pats.iter().all(|p| !p.is_empty())
+            && data.len() >= 64
+            && is_x86_feature_detected!("avx2")
+        {
+            // SAFETY: AVX2 runtime-checked; loads in-bounds below.
+            return Some(unsafe { find_multi_literal_spans_avx2(data, pats, word, first_only) });
+        }
+    }
+    let _ = (data, pats, word, first_only);
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_multi_literal_spans_avx2(
+    data: &[u8],
+    pats: &[&[u8]],
+    word: bool,
+    first_only: bool,
+) -> Vec<(usize, usize)> {
+    use core::arch::x86_64::*;
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let min_len = pats.iter().map(|p| p.len()).min().unwrap_or(0);
+    if min_len == 0 || data.len() < min_len {
+        return out;
+    }
+    let k = min_len.min(3);
+    let Some(teddy) = Teddy::new(pats, 0, k, false) else {
+        return out;
+    };
+    let ptr = data.as_ptr();
+    let last = data.len() - min_len;
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    while i + 128 + 2 < data.len() && i <= last {
+        // SAFETY: i+130 < len; prefetch is a hint.
+        unsafe { _mm_prefetch(ptr.add(i + 1024) as *const i8, _MM_HINT_T0) };
+        let mut masks = [0u32; 4];
+        for (blk, m) in masks.iter_mut().enumerate() {
+            // SAFETY: block end + k - 1 <= i+96+32+2 < len.
+            *m = unsafe { teddy.mask_at(ptr, i + blk * 32) };
+        }
+        for (blk, mut mask) in masks.into_iter().enumerate() {
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let cand = i + blk * 32 + bit;
+                if cand < pos || cand > last {
+                    continue;
+                }
+                let mut took = false;
+                for p in pats {
+                    if verify_at(data, cand, p, false)
+                        && (!word || word_ok_at(data, cand, cand + p.len()))
+                    {
+                        out.push((cand, cand + p.len()));
+                        pos = cand + p.len();
+                        took = true;
+                        break;
+                    }
+                }
+                if first_only && took {
+                    return out;
+                }
+                if !took && cand >= pos {
+                    pos = cand + 1;
+                }
+            }
+        }
+        i += 128;
+    }
+    while i + 34 <= data.len() && i <= last {
+        // SAFETY: i+34 <= len covers k<=3.
+        let mut mask = unsafe { teddy.mask_at(ptr, i) };
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let cand = i + bit;
+            if cand < pos || cand > last {
+                continue;
+            }
+            let mut took = false;
+            for p in pats {
+                if verify_at(data, cand, p, false)
+                    && (!word || word_ok_at(data, cand, cand + p.len()))
+                {
+                    out.push((cand, cand + p.len()));
+                    pos = cand + p.len();
+                    took = true;
+                    break;
+                }
+            }
+            if first_only && took {
+                return out;
+            }
+            if !took && cand >= pos {
+                pos = cand + 1;
+            }
+        }
+        i += 32;
+    }
+    let mut cand = pos.max(i);
+    while cand <= last {
+        let mut took = false;
+        for p in pats {
+            if verify_at(data, cand, p, false) && (!word || word_ok_at(data, cand, cand + p.len()))
+            {
+                out.push((cand, cand + p.len()));
+                cand += p.len();
+                took = true;
+                break;
+            }
+        }
+        if first_only && took {
+            return out;
+        }
+        if !took {
+            cand += 1;
+        }
+    }
+    out
+}
+
 /// Next candidate match start >= `pos`: rarest-byte anchor when the
 /// pattern has a rare byte, else an adjacent-pair (Teddy-lite)
 /// prefilter on the rarest adjacent pair. This keeps common-letter
@@ -346,6 +772,52 @@ unsafe fn count_range_avx2(
     let scan_start = range_start + off;
     let scan_end = end + off;
     let mut i = scan_start;
+    // 128-byte unrolled blocks: independent loads/compares keep
+    // the load ports busy on mmap'd data; prefetch ahead hides
+    // page-walk / TLB latency on large single files.
+    while i + 128 + 2 < haystack.len() && i < scan_end {
+        // SAFETY: i+130 < len; prefetch is a hint, any address ok.
+        unsafe { _mm_prefetch(haystack.as_ptr().add(i + 1024) as *const i8, _MM_HINT_T0) };
+        let mut masks = [0u32; 4];
+        for (blk, m) in masks.iter_mut().enumerate() {
+            let at = i + blk * 32;
+            // SAFETY: at+34 <= i+130 < len; loads at at, at+1, at+2.
+            let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at) as *const __m256i) };
+            let mut eq = _mm256_cmpeq_epi8(x, pa);
+            if mode >= 1 {
+                let y =
+                    unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at + 1) as *const __m256i) };
+                eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(y, pb));
+            }
+            if mode >= 2 {
+                let z =
+                    unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at + 2) as *const __m256i) };
+                eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(z, pc));
+            }
+            *m = _mm256_movemask_epi8(eq) as u32;
+        }
+        for (blk, mut mask) in masks.into_iter().enumerate() {
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let cand = i + blk * 32 + bit - off;
+                if cand < pos || cand >= end {
+                    continue;
+                }
+                if verify_at(haystack, cand, pattern, false) {
+                    if first.is_none() {
+                        first = Some(cand);
+                    }
+                    n += 1;
+                    last_end = cand + pattern.len();
+                    pos = last_end;
+                } else {
+                    pos = cand + 1;
+                }
+            }
+        }
+        i += 128;
+    }
     while i + 34 <= haystack.len() && i < scan_end {
         // SAFETY: i+34 <= len; loads at i, i+1, i+2 in-bounds.
         let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i) as *const __m256i) };
@@ -366,11 +838,7 @@ unsafe fn count_range_avx2(
             if cand < pos || cand >= end {
                 continue;
             }
-            if haystack[cand..cand + pattern.len()]
-                .iter()
-                .zip(pattern)
-                .all(|(a, b)| a == b)
-            {
+            if verify_at(haystack, cand, pattern, false) {
                 if first.is_none() {
                     first = Some(cand);
                 }
@@ -1776,6 +2244,79 @@ pub fn count_prefix_digits(haystack: &[u8], prefix: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests3 {
     use super::*;
+    #[test]
+    fn teddy_and_span_scans_match_naive() {
+        // deterministic pseudo-random haystack over a small alphabet
+        let mut hay = Vec::new();
+        let mut x: u64 = 0x12345678;
+        for _ in 0..200_000 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            hay.push(b"aAbBeErRoO tThH\n"[(x >> 33) as usize % 14]);
+        }
+        hay.extend_from_slice(b"ERROR error eRrOr the ERROR");
+        let naive = |pat: &[u8], ci: bool, word: bool| -> Vec<(usize, usize)> {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i + pat.len() <= hay.len() {
+                let eq = if ci {
+                    hay[i..i + pat.len()].eq_ignore_ascii_case(pat)
+                } else {
+                    &hay[i..i + pat.len()] == pat
+                };
+                if eq && (!word || word_ok_at(&hay, i, i + pat.len())) {
+                    out.push((i, i + pat.len()));
+                    i += pat.len();
+                } else {
+                    i += 1;
+                }
+            }
+            out
+        };
+        for (pat, ci, word) in [
+            (&b"ERROR"[..], false, false),
+            (b"error", true, false),
+            (b"the", false, true),
+            (b"ab", true, false),
+            (b"e", false, false),
+            (b"ERRORERROR", false, false),
+        ] {
+            let got = find_literal_spans(&hay, pat, ci, word, false);
+            if let Some(got) = got {
+                assert_eq!(got, naive(pat, ci, word), "pat={pat:?} ci={ci} word={word}");
+                let first = find_literal_spans(&hay, pat, ci, word, true).unwrap();
+                assert_eq!(first.len(), got.len().min(1));
+            }
+        }
+        // multi-literal Teddy vs naive leftmost-first
+        let pats: Vec<&[u8]> = vec![b"ERROR", b"error", b"the", b"ab"];
+        if let Some(got) = find_multi_literal_spans(&hay, &pats, false, false) {
+            let mut want = Vec::new();
+            let mut i = 0;
+            while i < hay.len() {
+                let mut took = false;
+                for p in &pats {
+                    if hay[i..].starts_with(p) {
+                        want.push((i, i + p.len()));
+                        i += p.len();
+                        took = true;
+                        break;
+                    }
+                }
+                if !took {
+                    i += 1;
+                }
+            }
+            assert_eq!(got, want);
+        }
+        // tail-boundary: matches straddling block edges and at EOF
+        let mut edge = vec![b'x'; 5000];
+        for at in [0usize, 27, 32, 123, 128, 4093, 4995] {
+            edge[at..at + 5].copy_from_slice(b"ERROR");
+        }
+        if let Some(got) = find_literal_spans(&edge, b"ERROR", false, false, false) {
+            assert_eq!(got.len(), 7, "{got:?}");
+        }
+    }
 
     #[test]
     fn count_byte_and_multi() {

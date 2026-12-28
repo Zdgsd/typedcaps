@@ -1271,7 +1271,16 @@ fn find_matches(
                 if alts.len() == 1 {
                     return find_literal(data, &alts[0], false, opts.word, first_only);
                 }
-                // multi-literal: scan each, merge leftmost-first
+                // multi-literal: one Teddy pass when available
+                {
+                    let refs: Vec<&[u8]> = alts.iter().map(|a| a.as_slice()).collect();
+                    if let Some(spans) =
+                        crate::fast::find_multi_literal_spans(data, &refs, opts.word, first_only)
+                    {
+                        return spans;
+                    }
+                }
+                // fallback: scan each, merge leftmost-first
                 // (alternation order breaks ties at same start)
                 let mut all: Vec<(usize, usize, usize)> = Vec::new();
                 for (ai, alt) in alts.iter().enumerate() {
@@ -1439,6 +1448,10 @@ fn find_literal(
     }
     if data.len() < pat.len() {
         return out;
+    }
+    // whole-buffer AVX2/Teddy mask scan (no per-candidate re-entry)
+    if let Some(spans) = crate::fast::find_literal_spans(data, pat, ci, word, first_only) {
+        return spans;
     }
     // anchor: rarest byte position (reuse rarity via uppercase/digit pref)
     let anchor = (0..pat.len())
@@ -1617,17 +1630,16 @@ fn search_with_matcher_offset(
                     let spans = find_literal(data, pat, opts.case_insensitive, opts.word, false);
                     (spans.len() as u64, !spans.is_empty())
                 } else {
-                    // count matching lines: after a hit, skip the
-                    // rest of the line entirely
+                    // count matching lines from one whole-buffer
+                    // span scan; a span counts only if it starts
+                    // past the previous counted line's end
+                    let spans = find_literal(data, pat, opts.case_insensitive, opts.word, false);
                     let mut lines = 0u64;
-                    let mut rest = data;
-                    loop {
-                        let spans = find_literal(rest, pat, opts.case_insensitive, opts.word, true);
-                        let Some(&(st, _)) = spans.first() else { break };
-                        lines += 1;
-                        match memchr(b'\n', rest, st) {
-                            Some(nl) if nl + 1 < rest.len() => rest = &rest[nl + 1..],
-                            _ => break,
+                    let mut line_end = 0usize;
+                    for &(st, _) in &spans {
+                        if lines == 0 || st > line_end {
+                            lines += 1;
+                            line_end = memchr(b'\n', data, st).unwrap_or(data.len());
                         }
                     }
                     (lines, lines > 0)
@@ -1786,6 +1798,39 @@ fn format_lines_offset(
     out: &mut Vec<u8>,
     line_offset: u64,
 ) {
+    // No-context fast path: emit matched lines directly, no
+    // intermediate line table, output pre-reserved.
+    if opts.before_context == 0 && opts.after_context == 0 {
+        out.reserve(matches.len().saturating_mul(80).min(data.len()));
+        let path_bytes = path_bytes(path);
+        let mut scanned = 0usize;
+        let mut line_no = 1u64 + line_offset;
+        let mut last_le: Option<usize> = None;
+        for &(s, _) in matches {
+            if let Some(le) = last_le {
+                if s <= le {
+                    continue;
+                }
+            }
+            let (ls, le) = line_bounds(data, s);
+            if opts.line_number {
+                line_no += count_newlines(data, scanned, ls);
+                scanned = ls;
+            }
+            if show_path {
+                out.extend_from_slice(&path_bytes);
+                out.push(b':');
+            }
+            if opts.line_number {
+                push_u64_bytes(out, line_no);
+                out.push(b':');
+            }
+            out.extend_from_slice(&data[ls..le]);
+            out.push(b'\n');
+            last_le = Some(le);
+        }
+        return;
+    }
     // matched lines: (start, end, lineno) deduped, incremental
     let mut lines: Vec<(usize, usize, u64)> = Vec::new();
     let mut scanned = 0usize;
@@ -1797,8 +1842,10 @@ fn format_lines_offset(
             }
         }
         let (ls, le) = line_bounds(data, s);
-        line_no += count_newlines(data, scanned, ls);
-        scanned = ls;
+        if opts.line_number || opts.before_context > 0 || opts.after_context > 0 {
+            line_no += count_newlines(data, scanned, ls);
+            scanned = ls;
+        }
         lines.push((ls, le, line_no));
     }
     let path_bytes = path_bytes(path);
@@ -1821,53 +1868,56 @@ fn format_lines_offset(
         }
         return;
     }
-    // context: single sequential pass over lines, ranges merged
-    let ranges: Vec<(u64, u64)> = {
-        let mut r: Vec<(u64, u64)> = Vec::new();
-        for &(_, _, no) in &lines {
-            let a = no
-                .saturating_sub(opts.before_context as u64)
-                .max(1 + line_offset);
-            let b = no + opts.after_context as u64;
-            if let Some(last) = r.last_mut() {
-                if a <= last.1 + 1 {
-                    last.1 = last.1.max(b);
-                    continue;
-                }
+    // Context: merged ranges anchored at matched lines; emit
+    // each range by walking back `before_context` lines from its
+    // anchor and forward to its end. No full-file line pass and
+    // no hash set — matched lines are sorted, so a pointer
+    // identifies match lines in order.
+    let mut ranges: Vec<(u64, u64, usize, u64)> = Vec::new(); // start,end,anchor_ls,anchor_no
+    for &(ls, _, no) in &lines {
+        let a = no
+            .saturating_sub(opts.before_context as u64)
+            .max(1 + line_offset);
+        let b = no + opts.after_context as u64;
+        if let Some(last) = ranges.last_mut() {
+            if a <= last.1 + 1 {
+                last.1 = last.1.max(b);
+                continue;
             }
-            r.push((a, b));
         }
-        r
-    };
-    let matched_nos: HashSet<u64> = lines.iter().map(|l| l.2).collect();
-    let mut range_i = 0usize;
-    let mut ls = 0usize;
-    let mut no = 1u64 + line_offset;
-    let mut emitted_any = false;
-    let mut last_emitted_range = usize::MAX;
-    while ls <= data.len() {
-        let le = memchr(b'\n', data, ls).unwrap_or(data.len());
-        while range_i < ranges.len() && no > ranges[range_i].1 {
-            range_i += 1;
+        ranges.push((a, b, ls, no));
+    }
+    out.reserve(lines.len().saturating_mul(80).min(data.len()));
+    let mut mi = 0usize; // index into lines (matched)
+    for (ri, &(start_no, end_no, anchor_ls, anchor_no)) in ranges.iter().enumerate() {
+        if ri > 0 {
+            out.extend_from_slice(b"--\n");
         }
-        if range_i >= ranges.len() {
-            break;
+        // walk back to range start line
+        let mut ls = anchor_ls;
+        let mut steps = anchor_no.saturating_sub(start_no);
+        let mut walked = 0u64;
+        while steps > 0 && ls > 0 {
+            ls = line_bounds(data, ls - 1).0;
+            steps -= 1;
+            walked += 1;
         }
-        if no >= ranges[range_i].0 {
-            if emitted_any && last_emitted_range != range_i {
-                out.extend_from_slice(b"--\n");
+        let mut no = anchor_no - walked;
+        while no <= end_no && ls <= data.len() {
+            let le = memchr(b'\n', data, ls).unwrap_or(data.len());
+            while mi < lines.len() && lines[mi].2 < no {
+                mi += 1;
             }
-            emit(out, ls, le, no, matched_nos.contains(&no));
-            emitted_any = true;
-            last_emitted_range = range_i;
-        }
-        if le >= data.len() {
-            break;
-        }
-        ls = le + 1;
-        no += 1;
-        if ls == data.len() {
-            break;
+            let is_match = mi < lines.len() && lines[mi].2 == no;
+            emit(out, ls, le, no, is_match);
+            if le >= data.len() {
+                break;
+            }
+            ls = le + 1;
+            no += 1;
+            if ls == data.len() {
+                break;
+            }
         }
     }
 }
@@ -2212,6 +2262,7 @@ extern "C" {
         off: i64,
     ) -> *mut core::ffi::c_void;
     fn munmap(addr: *mut core::ffi::c_void, len: usize) -> i32;
+    fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
 }
 #[cfg(unix)]
 unsafe fn libc_munmap(addr: *mut core::ffi::c_void, len: usize) {
@@ -2221,27 +2272,12 @@ unsafe fn libc_munmap(addr: *mut core::ffi::c_void, len: usize) {
 fn load_file(path: &Path, use_mmap: bool) -> std::io::Result<FileData> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
-    let mut head = [0u8; 8192];
-    let n = file.read(&mut head)?;
-    if n < head.len() {
-        // regular file: short read means EOF (loop once to be safe)
-        let mut buf = head[..n].to_vec();
-        if n > 0 {
-            let mut extra = [0u8; 8192];
-            loop {
-                let m = file.read(&mut extra)?;
-                if m == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&extra[..m]);
-            }
-        }
-        return Ok(FileData::Owned(buf));
-    }
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0) as usize;
+    let md = file.metadata().ok();
+    let len = md.as_ref().map(|m| m.len()).unwrap_or(0) as usize;
+    let regular = md.as_ref().map(|m| m.is_file()).unwrap_or(false);
     #[cfg(unix)]
     {
-        if use_mmap && len >= 1 << 20 {
+        if use_mmap && regular && len >= 1 << 20 {
             use std::os::unix::io::AsRawFd;
             const PROT_READ: i32 = 1;
             const MAP_PRIVATE: i32 = 2;
@@ -2256,12 +2292,25 @@ fn load_file(path: &Path, use_mmap: bool) -> std::io::Result<FileData> {
                 )
             };
             if !ptr.is_null() && ptr as isize != -1 {
+                // Sequential + will-need: kernel readahead tuned
+                // for a single forward scan of a large file.
+                // Advice is a hint; errors are ignored.
+                const MADV_SEQUENTIAL: i32 = 2;
+                const MADV_WILLNEED: i32 = 3;
+                unsafe {
+                    madvise(ptr, len, MADV_SEQUENTIAL);
+                    madvise(ptr, len, MADV_WILLNEED);
+                }
                 return Ok(FileData::Mapped(ptr as *mut u8, len));
             }
         }
     }
-    let mut buf = Vec::with_capacity(len.max(head.len()));
-    buf.extend_from_slice(&head);
+    if regular && len > 0 {
+        let mut buf = Vec::with_capacity(len);
+        file.read_to_end(&mut buf)?;
+        return Ok(FileData::Owned(buf));
+    }
+    let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
     Ok(FileData::Owned(buf))
 }
@@ -2336,11 +2385,20 @@ pub fn search_paths(paths: &[PathBuf], opts: &SearchOptions) -> Result<Vec<FileR
                     && !opts.binary_as_text
                     && matches!(opts.mode, SearchMode::Lines | SearchMode::OnlyMatching));
             if parallel_ok {
-                // split at newline boundaries, search chunks in
-                // parallel, merge in order with line offsets
-                let chunk = data.len() / threads;
+                // Split at newline boundaries into more chunks
+                // than threads and let workers steal chunks, so a
+                // slow region (dense matches, cold pages) cannot
+                // strand one thread while others idle. Line
+                // offsets are only computed when output actually
+                // needs line numbers or context — counting
+                // newlines over the whole file serially first
+                // would erase the parallel win for count modes.
+                let need_offsets =
+                    opts.line_number || opts.before_context > 0 || opts.after_context > 0;
+                let n_chunks = (threads * 4).min((data.len() / (1 << 20)).max(1));
+                let chunk = data.len() / n_chunks.max(1);
                 let mut bounds: Vec<usize> = vec![0];
-                for t in 1..threads {
+                for t in 1..n_chunks {
                     let target = t * chunk;
                     let b = memchr(b'\n', &data, target)
                         .map(|n| n + 1)
@@ -2354,32 +2412,56 @@ pub fn search_paths(paths: &[PathBuf], opts: &SearchOptions) -> Result<Vec<FileR
                 let mut off = 0u64;
                 for w in bounds.windows(2) {
                     ranges.push((w[0], w[1], off));
-                    off += count_newlines(&data, w[0], w[1]);
+                    if need_offsets {
+                        off += count_newlines(&data, w[0], w[1]);
+                    }
                 }
                 let count_mode =
                     matches!(opts.mode, SearchMode::CountLines | SearchMode::CountMatches);
-                let results: Vec<Result<FileResult, String>> = std::thread::scope(|scope| {
-                    let handles: Vec<_> = ranges
-                        .iter()
-                        .map(|&(a, b, off)| {
-                            let data = &data;
-                            let opts = &opts;
-                            let matcher = &matcher;
-                            scope.spawn(move || {
-                                search_with_matcher_offset(
-                                    &data[a..b],
-                                    opts,
-                                    matcher,
-                                    p,
-                                    show_path,
-                                    off,
-                                    count_mode,
-                                )
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let per_worker: Vec<Vec<(usize, Result<FileResult, String>)>> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = (0..threads)
+                            .map(|_| {
+                                let data = &data;
+                                let opts = &opts;
+                                let matcher = &matcher;
+                                let ranges = &ranges;
+                                let next = &next;
+                                scope.spawn(move || {
+                                    let mut mine = Vec::new();
+                                    loop {
+                                        let idx =
+                                            next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if idx >= ranges.len() {
+                                            break;
+                                        }
+                                        let (a, b, off) = ranges[idx];
+                                        mine.push((
+                                            idx,
+                                            search_with_matcher_offset(
+                                                &data[a..b],
+                                                opts,
+                                                matcher,
+                                                p,
+                                                show_path,
+                                                off,
+                                                count_mode,
+                                            ),
+                                        ));
+                                    }
+                                    mine
+                                })
                             })
-                        })
-                        .collect();
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
-                });
+                            .collect();
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+                let mut slots: Vec<Option<FileResult>> = (0..ranges.len()).map(|_| None).collect();
+                for mine in per_worker {
+                    for (idx, r) in mine {
+                        slots[idx] = Some(r?);
+                    }
+                }
                 let mut merged = FileResult {
                     path: p.clone(),
                     output: Vec::new(),
@@ -2387,8 +2469,7 @@ pub fn search_paths(paths: &[PathBuf], opts: &SearchOptions) -> Result<Vec<FileR
                     matched: false,
                     binary,
                 };
-                for r in results {
-                    let r = r?;
+                for r in slots.into_iter().flatten() {
                     merged.matches += r.matches;
                     merged.matched |= r.matched;
                     merged.output.extend_from_slice(&r.output);
