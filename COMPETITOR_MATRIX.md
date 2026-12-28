@@ -28,7 +28,7 @@ source; Blood 0.0.25.
 | count byte / lines | memchr iter, wc, grep -c, tokei, scc, cloc | count_byte 3.1-3.7 | **memchr iter 1.3-1.7** | LOSS in-memory; WIN vs tokei (r1: 98 vs 1129, diff job) |
 | multi-pattern count | aho-corasick, regex alt | **22.5-25.4** | aho 41-87, regex 34-90 | **WIN** (new count_substrings) |
 | prefix+digits (`status=\d+`) | regex, fancy-regex | **16.6-18.2** | regex 32-34 | **WIN** (new count_prefix_digits) |
-| general regex (10MB log count, round 6) | regex, fancy-regex | fast::Regex Pike VM: literal 0.63, class-run `[A-Z]{4,}` 13-103, no-match lit 0.18, compile 1.6-4.5us | regex: literal 0.62, class-run 88-295, no-match 0.32, compile 312-714us; but status=\d+ 11 vs ours 88-287, date 10-28 vs 40-228, alt 1.7 vs 10-96, `.*ERROR.*` 94-185 vs 1484-1798 | **WIN compile/class-run/no-match; LOSS general scan (regex DFA+SIMD prefilter)**; fancy-regex untested |
+| general regex (10MB log count, round 7) | regex, fancy-regex | fast::Regex lazy DFA + SIMD prefilters: date 7.8, alt 1.9, `.*ERROR.*` 18.3, `[A-Z]{4,}` 8.6, user=\w+ 7.6, compile 1.6-4.5us (r6) | regex 1.13.1: date 11.3, alt 2.6, `.*ERROR.*` 35.5, `[A-Z]{4,}` 28.9, user 8.8; but status=\d+ 7.1 vs ours 7.4, status-alt 5.8 vs 10.7, worker 3.9 vs 8.5, ms=\d{2,3} 5.9 vs 8.2, `\d+` 51.7 vs 175.9 | **WIN date/alt/`.*ERROR.*`/class-run/user/compile/no-match; ~tie status=\d+, `\bERROR\b`; LOSS dense-match `\d+` count and anchored-DFA-per-candidate shapes**; fancy-regex untested |
 | walk count+size 10k | fd, find, ls, ignore, walkdir, jwalk | **par 8.7-17.7, seq 22-23.5** | ignore par 17.7-21.0, walkdir 31-35, fd 87 (r1, prints paths), find CLI 10.4 (count only, no size) | **WIN** vs crates; find count-only not like-for-like |
 | cat/stream 50MB | bat, cat, std io::copy | 283.9 (r1) | bat 8611 (r1), cat CLI 9.0 to /dev/null (sendfile) | WIN vs bat; **LOSS vs cat/sendfile** |
 | JSON serialize item | serde_json, simd-json, json crate | **5.5** | serde_json reuse 6.1-11.8 | **WIN** (specialized writer) |
@@ -84,8 +84,12 @@ source. ag/ack are grep-class tools; grep + rg bracket them.
    dispatch). Closing this needs either MSRV bump to 1.89+ for
    runtime-detected AVX-512, or a Teddy implementation at AVX2
    parity. Parallel typedcaps ties/wins wall-clock.
-2. **General regex scan speed** (fast::Regex Pike VM landed round 6; regex crate DFA still wins most scans — next: lazy DFA / SIMD first-set)
-   beyond literal/multi/prefix-digits shapes).
+2. **General regex dense-match count** (round 7 lazy DFA +
+   SIMD prefilters landed; remaining losses: `\d+`-style counts
+   with >1M matches, where per-match restart dominates, and
+   anchored attempts that bail to the DFA per candidate
+   (alternation/optional tails). Next: single-pass DFA count
+   with bounded rewind, cheaper anchored transitions.
 3. **foldhash wins large-input hash** by ~25%.
 4. **cat/sendfile wins streaming copy**; typedcaps has no
    sendfile helper yet.
@@ -105,3 +109,45 @@ find_substring/count_lines/copy_stream added (wins/ties above),
 fast_hash 8-lane ~ties foldhash large, Rng switched to wyrand
 after losing to fastrand (re-race owed). Integration test covers
 every public operation together.
+
+## Round 7 additions (regex optimization)
+
+fast::Regex gained a lazy DFA (subset construction over
+priority-ordered Pike thread lists, cached transitions keyed by
+byte equivalence class + assertion context + injection, start-tag
+propagation for unanchored search, per-state SIMD skip tables for
+identity self-loops), an AVX2 nibble-table first-byte-set scan,
+Teddy multi-literal spans for literal alternation, whole-buffer
+literal spans for border-free prefixes, bounded-offset required
+literals down to one rare byte (the `-` in a date), and a
+straight-line/class-run anchored fast path that bails to the DFA
+only at splits. Leftmost-first semantics are preserved exactly
+(alternation and lazy quantifiers included); the Pike VM remains
+the fallback on DFA state overflow. Linear time is kept: one
+cached transition per byte in general scans.
+
+10MB log (114k lines), count, 15 interleaved rounds, identical
+counts asserted, min ms, contended VM as above. Before = round 6
+engine measured in the same harness at the start of this round.
+
+| pattern | count | before | round 7 | regex 1.13.1 | verdict |
+|---|---|---|---|---|---|
+| `status=\d+` | 114000 | 21.9 | 7.4 | 7.1 | ~tie |
+| `\d{4}-\d{2}-\d{2}` | 114000 | 36.3 | **7.8** | 11.3 | WIN |
+| `ERROR\|WARN\|FATAL` | 26823 | 10.2 | **1.9** | 2.6 | WIN |
+| `.*ERROR.*` | 6705 | 778 | **18.3** | 35.5 | WIN |
+| `[A-Z]{4,}` | 114000 | 16.8 | **8.6** | 28.9 | WIN |
+| `\d+` | 1367998 | 289 | 175.9 | **51.7** | LOSS dense-match restart |
+| `worker-\d+ status=\d+` | 0 | 18.4 | 8.5 | **3.9** | LOSS anchored DFA/candidate |
+| `user=\w+` | 113999 | 98.7 | **7.6** | 8.8 | WIN |
+| `zzqqx\d+` | 0 | 0.19 | **0.54** | 0.67 | WIN (noise-level) |
+| `[a-z]+@[a-z]+\.com` | 0 | 0.33 | **0.24** | 0.67 | WIN required-literal existence |
+| `status=(200\|404\|500)` | 85500 | 111 | 10.7 | **5.8** | LOSS anchored DFA/candidate |
+| `\bERROR\b` | 6705 | 0.90 | 0.93 | 0.93 | tie |
+| `ms=\d{2,3}\b` | 112730 | 22.8 | 8.2 | **5.9** | LOSS anchored DFA/candidate |
+
+Differential vs regex crate (55 patterns x 59 haystacks incl.
+deterministic random and log-like, find/count/is_match/all spans):
+0 differences except `z*`-style empty matches immediately after a
+non-empty match, where typedcaps count emits the empty match
+(documented semantics, pre-existing) and regex find_iter does not.

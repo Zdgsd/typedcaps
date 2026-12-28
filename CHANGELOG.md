@@ -15,6 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Required-literal / first-byte prefilters; compile-once
   `is_match`/`find`/`count`. No backreferences/look-around/Unicode
   classes. Benchmarks vs the regex crate in COMPETITOR_MATRIX.md.
+- `fast::Regex` performance: lazy DFA (subset construction over
+  priority-ordered thread lists, cached transitions, assertion
+  context, per-state SIMD skip tables) with exact leftmost-first
+  semantics, AVX2 first-byte-set scan, Teddy multi-literal spans
+  for literal alternation, whole-buffer spans for border-free
+  prefixes, bounded-offset required literals, and a
+  straight-line/class-run anchored fast path. Pike VM remains the
+  fallback on DFA state overflow. Round 7 numbers in
+  COMPETITOR_MATRIX.md.
 
 ### Added
 - Teddy prefilter (nibble-shuffle, up to 8 patterns) for

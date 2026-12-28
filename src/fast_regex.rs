@@ -11,11 +11,17 @@
 //! Unicode classes/properties, flags, named groups, capture
 //! extraction (groups structure the pattern only).
 //!
-//! When the pattern has a required literal prefix, search first
-//! locates candidate starts with the crate's memchr-anchored literal
-//! search and runs the VM only at those starts; a required inner
-//! literal acts as an existence prefilter. Otherwise the VM scans
-//! with start-thread injection, still linear.
+//! Search strategy, fastest first: literal alternations use the
+//! crate's Teddy multi-literal scan; a required literal prefix (or
+//! a required literal at a bounded offset) locates candidate
+//! starts with memchr-anchored literal search; a rare first-byte
+//! set locates candidates with an AVX2 nibble-table scan. Anchored
+//! attempts and general scans run a lazy DFA (subset construction
+//! over priority-ordered thread lists, cached transitions,
+//! assertion context in the transition key), which preserves
+//! leftmost-first semantics exactly, including alternation and
+//! lazy quantifiers. The Pike VM remains the fallback when the
+//! DFA is not applicable (too many byte classes / states).
 //!
 //! ```
 //! let re = typedcaps::fast::Regex::new(r"status=\d+").unwrap();
@@ -970,6 +976,88 @@ fn required_literal_offset(ast: &Ast) -> (Vec<u8>, usize, Option<usize>) {
     best
 }
 
+// ---- SIMD first-byte-set scan ------------------------------------------
+
+/// Nibble tables for AVX2 set membership: byte b is in the set iff
+/// `lo[b & 15] & hi[b >> 4]` has the 0x80 flag (Teddy-style).
+fn class_tables(c: &Class) -> ([u8; 32], [u8; 32]) {
+    let mut lo = [0u8; 32];
+    let mut hi = [0u8; 32];
+    for b in 0..=255u8 {
+        if class_has(c, b) {
+            lo[(b & 15) as usize] |= 0x80;
+            lo[16 + (b & 15) as usize] |= 0x80;
+            hi[(b >> 4) as usize] |= 0x80;
+            hi[16 + (b >> 4) as usize] |= 0x80;
+        }
+    }
+    (lo, hi)
+}
+
+/// First index >= `from` whose byte is in `class`.
+fn find_in_set(
+    class: &Class,
+    tables: &([u8; 32], [u8; 32]),
+    hay: &[u8],
+    from: usize,
+) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if hay.len().saturating_sub(from) >= 32 && is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked at runtime; only full 32-byte
+            // chunks inside the slice are loaded.
+            return unsafe { find_in_set_avx2(class, tables, hay, from) };
+        }
+    }
+    hay[from.min(hay.len())..]
+        .iter()
+        .position(|&b| class_has(class, b))
+        .map(|o| from + o)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_in_set_avx2(
+    class: &Class,
+    tables: &([u8; 32], [u8; 32]),
+    hay: &[u8],
+    from: usize,
+) -> Option<usize> {
+    use core::arch::x86_64::*;
+    // SAFETY: tables are 32-byte arrays; chunk loads stay in-bounds
+    // per the loop condition.
+    unsafe {
+        let lo_t = _mm256_loadu_si256(tables.0.as_ptr() as *const __m256i);
+        let hi_t = _mm256_loadu_si256(tables.1.as_ptr() as *const __m256i);
+        let nib = _mm256_set1_epi8(0x0f);
+        let ptr = hay.as_ptr();
+        let mut i = from;
+        while i + 32 <= hay.len() {
+            let chunk = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+            let lo = _mm256_shuffle_epi8(lo_t, _mm256_and_si256(chunk, nib));
+            let hi = _mm256_shuffle_epi8(hi_t, _mm256_and_si256(_mm256_srli_epi16(chunk, 4), nib));
+            let mask = _mm256_movemask_epi8(_mm256_and_si256(lo, hi)) as u32;
+            if mask != 0 {
+                // Verify: nibble tables can false-positive when the
+                // set is not a union of nibble rectangles.
+                let mut m = mask;
+                while m != 0 {
+                    let bit = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if class_has(class, hay[i + bit]) {
+                        return Some(i + bit);
+                    }
+                }
+            }
+            i += 32;
+        }
+        hay[i..]
+            .iter()
+            .position(|&b| class_has(class, b))
+            .map(|o| i + o)
+    }
+}
+
 // ---- Public API --------------------------------------------------------
 
 /// A compiled regular expression. Compile once, search many times.
@@ -983,6 +1071,12 @@ pub struct Regex {
     first: Option<Class>,            // possible first bytes
     alt_literals: Vec<Vec<u8>>,      // set when pattern is literal alternation
     anchored: bool,
+    first_tables: Option<([u8; 32], [u8; 32])>, // AVX2 tables for `first`
+    byte_class: [u8; 256],                      // byte equivalence classes for the DFA
+    n_classes: usize,
+    dfa_ok: bool,
+    has_assert: bool,
+    first_candidate: bool,
 }
 
 impl Regex {
@@ -1043,15 +1137,70 @@ impl Regex {
         let (start, outs) = compiler.compile(&ast)?;
         let m = compiler.emit(Inst::Match);
         patch_outs(&mut compiler.prog, &outs, m);
+        let prog = compiler.prog;
+        // Byte equivalence classes: two bytes are equivalent when
+        // every class instruction treats them the same. DFA
+        // transitions key on the class, not the raw byte.
+        let mut distinct: Vec<Class> = Vec::new();
+        for inst in &prog {
+            if let Inst::Class(c, _) = inst {
+                if !distinct.contains(c) {
+                    distinct.push(*c);
+                }
+            }
+        }
+        let dfa_ok = distinct.len() <= 60 && prog.len() <= 8192;
+        let mut byte_class = [0u8; 256];
+        let mut n_classes = 0usize;
+        if dfa_ok {
+            let mut sig_ids: std::collections::HashMap<u64, u8> = std::collections::HashMap::new();
+            for b in 0..=255u8 {
+                let mut sig = 0u64;
+                for (i, c) in distinct.iter().enumerate() {
+                    if class_has(c, b) {
+                        sig |= 1u64 << i;
+                    }
+                }
+                let id = *sig_ids.entry(sig).or_insert_with(|| {
+                    let id = n_classes as u8;
+                    n_classes += 1;
+                    id
+                });
+                byte_class[b as usize] = id;
+            }
+        }
+        let has_assert = prog.iter().any(|i| matches!(i, Inst::Assert(..)));
+        let first_candidate = match &first {
+            Some(c) => {
+                let mut bits = 0u32;
+                let mut rare = true;
+                for b in 0..=255u8 {
+                    if class_has(c, b) {
+                        bits += 1;
+                        if super::byte_rarity(b) > 40 {
+                            rare = false;
+                        }
+                    }
+                }
+                bits <= 32 && rare
+            }
+            None => false,
+        };
         Ok(Regex {
-            prog: compiler.prog,
+            prog,
             start,
             prefix,
             required,
             req_off: (req_min, req_max),
+            first_tables: first.as_ref().map(class_tables),
             first,
             alt_literals,
             anchored,
+            byte_class,
+            n_classes,
+            dfa_ok,
+            has_assert,
+            first_candidate,
         })
     }
 
@@ -1067,47 +1216,65 @@ impl Regex {
     /// Number of non-overlapping matches (empty matches advance by
     /// one byte, as in common regex engines).
     pub fn count(&self, haystack: &[u8]) -> u64 {
-        let mut vm = Vm::new(&self.prog);
         if !self.alt_literals.is_empty() {
-            // Single scan over first bytes; check literals in order.
+            if let Some(spans) = self.alt_spans(haystack, 0, false) {
+                return spans.len() as u64;
+            }
+            // Fallback: SIMD first-byte scan, literals in order.
             let mut firsts: Class = [0; 4];
             for lit in &self.alt_literals {
                 class_set(&mut firsts, lit[0]);
             }
+            let tables = class_tables(&firsts);
             let mut n = 0u64;
             let mut pos = 0usize;
-            while pos < haystack.len() {
-                match haystack[pos..].iter().position(|&b| class_has(&firsts, b)) {
-                    Some(off) => {
-                        let cand = pos + off;
-                        let mut matched = None;
-                        for lit in &self.alt_literals {
-                            if haystack[cand..].starts_with(lit) {
-                                matched = Some(lit.len());
-                                break;
-                            }
-                        }
-                        match matched {
-                            Some(len) => {
-                                n += 1;
-                                pos = cand + len;
-                            }
-                            None => pos = cand + 1,
-                        }
+            while let Some(cand) = find_in_set(&firsts, &tables, haystack, pos) {
+                let mut matched = None;
+                for lit in &self.alt_literals {
+                    if haystack[cand..].starts_with(lit) {
+                        matched = Some(lit.len());
+                        break;
                     }
-                    None => break,
+                }
+                match matched {
+                    Some(len) => {
+                        n += 1;
+                        pos = cand + len;
+                    }
+                    None => pos = cand + 1,
                 }
             }
             return n;
         }
+        let mut vm = Vm::new(&self.prog);
+        let mut dfa = self.make_dfa();
         if !self.anchored && self.prefix.len() >= 2 {
             // Single candidate pass (no per-match search restart).
+            // Whole-buffer literal spans when the prefix cannot
+            // overlap itself; per-candidate search otherwise.
+            if Self::border_free(&self.prefix) {
+                if let Some(spans) =
+                    super::find_literal_spans(haystack, &self.prefix, false, false, false)
+                {
+                    let mut n = 0u64;
+                    let mut next_allowed = 0usize;
+                    for (i, _) in spans {
+                        if i >= next_allowed {
+                            if let Some(e) = self.run_anchored(haystack, i, &mut vm, &mut dfa) {
+                                n += 1;
+                                next_allowed = if e > i { e } else { e + 1 };
+                            }
+                        }
+                    }
+                    return n;
+                }
+            }
             let mut n = 0u64;
             let mut pos = 0usize;
             let mut next_allowed = 0usize;
             while let Some(i) = super::find_substring(haystack, &self.prefix, pos) {
                 if i >= next_allowed {
-                    if let Some(e) = self.run_anchored(haystack, i, &mut vm) {
+                    if let Some(e) = self.run_anchored(haystack, i, &mut vm, &mut dfa) {
                         n += 1;
                         next_allowed = if e > i { e } else { e + 1 };
                     }
@@ -1116,10 +1283,79 @@ impl Regex {
             }
             return n;
         }
+        if !self.anchored && self.required_candidate() {
+            // Single candidate pass over required-literal hits.
+            let (min_off, max_off) = (self.req_off.0, self.req_off.1.unwrap());
+            if self.required.len() >= 2 && Self::border_free(&self.required) {
+                if let Some(spans) =
+                    super::find_literal_spans(haystack, &self.required, false, false, false)
+                {
+                    let mut n = 0u64;
+                    let mut next_allowed = 0usize;
+                    let mut tried_up_to: Option<usize> = None;
+                    for (i, _) in spans {
+                        if i < min_off {
+                            continue;
+                        }
+                        let lo = i.saturating_sub(max_off);
+                        let hi = i - min_off;
+                        for cand in lo..=hi {
+                            if cand < next_allowed || tried_up_to.is_some_and(|t| cand <= t) {
+                                continue;
+                            }
+                            tried_up_to = Some(cand);
+                            if let Some(e) = self.run_anchored(haystack, cand, &mut vm, &mut dfa) {
+                                n += 1;
+                                next_allowed = if e > cand { e } else { e + 1 };
+                                break;
+                            }
+                        }
+                    }
+                    return n;
+                }
+            }
+            let mut n = 0u64;
+            let mut pos = min_off;
+            let mut next_allowed = 0usize;
+            let mut tried_up_to: Option<usize> = None;
+            while let Some(i) = super::find_substring(haystack, &self.required, pos) {
+                let lo = i.saturating_sub(max_off);
+                let hi = i.saturating_sub(min_off);
+                for cand in lo..=hi {
+                    if cand < next_allowed || tried_up_to.is_some_and(|t| cand <= t) {
+                        continue;
+                    }
+                    tried_up_to = Some(cand);
+                    if let Some(e) = self.run_anchored(haystack, cand, &mut vm, &mut dfa) {
+                        n += 1;
+                        next_allowed = if e > cand { e } else { e + 1 };
+                        break;
+                    }
+                }
+                pos = i + 1;
+            }
+            return n;
+        }
+        if !self.anchored && self.first_candidate {
+            // Single candidate pass over rare first bytes.
+            let (first, tables) = (self.first.unwrap(), self.first_tables.unwrap());
+            let mut n = 0u64;
+            let mut pos = 0usize;
+            while let Some(cand) = find_in_set(&first, &tables, haystack, pos) {
+                match self.run_anchored(haystack, cand, &mut vm, &mut dfa) {
+                    Some(e) => {
+                        n += 1;
+                        pos = if e > cand { e } else { e + 1 };
+                    }
+                    None => pos = cand + 1,
+                }
+            }
+            return n;
+        }
         let mut n = 0u64;
         let mut pos = 0usize;
         while pos <= haystack.len() {
-            match self.find_from_vm(haystack, pos, &mut vm) {
+            match self.find_from_vm(haystack, pos, &mut vm, &mut dfa) {
                 Some((s, e)) => {
                     n += 1;
                     pos = if e > s { e } else { e + 1 };
@@ -1130,9 +1366,61 @@ impl Regex {
         n
     }
 
+    /// True when `pat` has no proper border (no prefix equals a
+    /// suffix), so non-overlapping literal spans enumerate every
+    /// occurrence — safe for candidate generation.
+    fn border_free(pat: &[u8]) -> bool {
+        (1..pat.len()).all(|k| pat[..k] != pat[pat.len() - k..])
+    }
+
+    /// Teddy multi-literal spans for literal alternation, when
+    /// available (AVX2, <= 8 alternatives).
+    fn alt_spans(&self, hay: &[u8], from: usize, first_only: bool) -> Option<Vec<(usize, usize)>> {
+        let pats: Vec<&[u8]> = self.alt_literals.iter().map(|l| l.as_slice()).collect();
+        super::find_multi_literal_spans(&hay[from.min(hay.len())..], &pats, false, first_only).map(
+            |spans| {
+                spans
+                    .into_iter()
+                    .map(|(a, b)| (a + from, b + from))
+                    .collect()
+            },
+        )
+    }
+
+    /// Required literal usable for candidate generation: bounded
+    /// offset range, and either >= 2 bytes or a single rare byte
+    /// (e.g. the `-` in a date pattern).
+    fn required_candidate(&self) -> bool {
+        if self.required.is_empty() {
+            return false;
+        }
+        match self.req_off.1 {
+            Some(max_off) => {
+                max_off - self.req_off.0 <= 16
+                    && (self.required.len() >= 2 || super::byte_rarity(self.required[0]) <= 60)
+            }
+            None => false,
+        }
+    }
+
+    fn make_dfa(&self) -> Option<Dfa<'_>> {
+        if self.dfa_ok {
+            Some(Dfa::new(self))
+        } else {
+            None
+        }
+    }
+
     pub fn find_from(&self, haystack: &[u8], from: usize) -> Option<(usize, usize)> {
         let mut vm = Vm::new(&self.prog);
-        self.find_from_vm(haystack, from, &mut vm)
+        // DFA setup is amortized over a long scan / many candidates;
+        // for short haystacks the Pike VM fast paths are cheaper.
+        let mut dfa = if haystack.len().saturating_sub(from) > 8192 {
+            self.make_dfa()
+        } else {
+            None
+        };
+        self.find_from_vm(haystack, from, &mut vm, &mut dfa)
     }
 
     fn find_from_vm(
@@ -1140,6 +1428,7 @@ impl Regex {
         haystack: &[u8],
         from: usize,
         vm: &mut Vm<'_>,
+        dfa: &mut Option<Dfa<'_>>,
     ) -> Option<(usize, usize)> {
         if from > haystack.len() {
             return None;
@@ -1148,9 +1437,12 @@ impl Regex {
             if from > 0 {
                 return None;
             }
-            return self.run_anchored(haystack, 0, vm).map(|e| (0, e));
+            return self.run_anchored(haystack, 0, vm, dfa).map(|e| (0, e));
         }
         if !self.alt_literals.is_empty() {
+            if let Some(spans) = self.alt_spans(haystack, from, true) {
+                return spans.into_iter().next();
+            }
             let mut best: Option<(usize, usize)> = None;
             for lit in &self.alt_literals {
                 if let Some(i) = super::find_substring(haystack, lit, from) {
@@ -1165,7 +1457,7 @@ impl Regex {
         if self.prefix.len() >= 2 {
             let mut pos = from;
             while let Some(i) = super::find_substring(haystack, &self.prefix, pos) {
-                if let Some(e) = self.run_anchored(haystack, i, vm) {
+                if let Some(e) = self.run_anchored(haystack, i, vm, dfa) {
                     return Some((i, e));
                 }
                 pos = i + 1;
@@ -1174,61 +1466,103 @@ impl Regex {
         }
         // Required literal at a bounded offset: candidate starts are
         // literal occurrences shifted back by the offset range.
-        if self.required.len() >= 2 {
-            if let Some(max_off) = self.req_off.1 {
-                if max_off - self.req_off.0 <= 16 {
-                    let mut pos = from + self.req_off.0;
-                    let mut tried_up_to: Option<usize> = None;
-                    while let Some(i) = super::find_substring(haystack, &self.required, pos) {
-                        let lo = i.saturating_sub(max_off).max(from);
-                        let hi = i.saturating_sub(self.req_off.0);
-                        for cand in lo..=hi {
-                            if tried_up_to.is_some_and(|t| cand <= t) {
-                                continue;
-                            }
-                            tried_up_to = Some(cand);
-                            if let Some(e) = self.run_anchored(haystack, cand, vm) {
-                                return Some((cand, e));
-                            }
-                        }
-                        pos = i + 1;
+        if self.required_candidate() {
+            let max_off = self.req_off.1.unwrap();
+            let mut pos = from + self.req_off.0;
+            let mut tried_up_to: Option<usize> = None;
+            while let Some(i) = super::find_substring(haystack, &self.required, pos) {
+                let lo = i.saturating_sub(max_off).max(from);
+                let hi = i.saturating_sub(self.req_off.0);
+                for cand in lo..=hi {
+                    if tried_up_to.is_some_and(|t| cand <= t) {
+                        continue;
                     }
-                    return None;
+                    tried_up_to = Some(cand);
+                    if let Some(e) = self.run_anchored(haystack, cand, vm, dfa) {
+                        return Some((cand, e));
+                    }
                 }
+                pos = i + 1;
             }
-            super::find_substring(haystack, &self.required, from)?;
-        } else if !self.required.is_empty()
+            return None;
+        }
+        if !self.required.is_empty()
             && super::find_substring(haystack, &self.required, from).is_none()
         {
             return None;
         }
-        // First-byte-set candidates.
-        if let Some(first) = &self.first {
+        // Rare first-byte-set candidates.
+        if self.first_candidate {
+            let (first, tables) = (self.first.unwrap(), self.first_tables.unwrap());
             let mut pos = from;
-            while pos < haystack.len() {
-                {
-                    let off = haystack[pos..].iter().position(|&b| class_has(first, b))?;
-                    let cand = pos + off;
-                    if let Some(e) = self.run_anchored(haystack, cand, vm) {
-                        return Some((cand, e));
-                    }
-                    pos = cand + 1;
+            while let Some(cand) = find_in_set(&first, &tables, haystack, pos) {
+                if let Some(e) = self.run_anchored(haystack, cand, vm, dfa) {
+                    return Some((cand, e));
                 }
+                pos = cand + 1;
+            }
+            return None;
+        }
+        // General scan: lazy DFA when available (linear, one cached
+        // transition per byte), Pike VM otherwise.
+        if let Some(d) = dfa.as_mut() {
+            match d.search(haystack, from) {
+                Ok(found) => return found,
+                Err(()) => *dfa = None, // state explosion: fall back
+            }
+        }
+        if let Some(first) = &self.first {
+            let tables = self.first_tables.unwrap();
+            let mut pos = from;
+            while let Some(cand) = find_in_set(first, &tables, haystack, pos) {
+                if let Some(e) = self.run_anchored(haystack, cand, vm, dfa) {
+                    return Some((cand, e));
+                }
+                pos = cand + 1;
             }
             return None;
         }
         self.run_search(haystack, from, vm)
     }
 
-    /// Pike VM anchored at `start`; returns match end if matched.
-    fn run_anchored(&self, hay: &[u8], start: usize, vm: &mut Vm<'_>) -> Option<usize> {
-        // Fast path: follow a single thread while the program is a
-        // straight line of classes/assertions (no split). Most
-        // literal/class-chain patterns never leave this path.
+    /// Anchored match at `start`; returns match end if matched.
+    /// Straight-line fast path first; on a split it cannot resolve
+    /// alone, the lazy DFA continues from that instruction (Pike
+    /// VM when the DFA is unavailable / overflows).
+    fn run_anchored(
+        &self,
+        hay: &[u8],
+        start: usize,
+        vm: &mut Vm<'_>,
+        dfa: &mut Option<Dfa<'_>>,
+    ) -> Option<usize> {
+        match self.anchored_fast(hay, start, vm) {
+            Ok(done) => done,
+            Err((pc, pos)) => {
+                if let Some(d) = dfa.as_mut() {
+                    match d.anchored_pc(hay, pos, pc) {
+                        Ok(found) => return found,
+                        Err(()) => *dfa = None,
+                    }
+                }
+                self.run_anchored_pike(hay, pc, pos, vm)
+            }
+        }
+    }
+
+    /// Single-thread fast path: straight line of classes and
+    /// assertions, plus greedy class-star / lazy splits whose
+    /// preferred outcome is Match. Ok(end) is final; Err((pc,pos))
+    /// bails to DFA/Pike at a split needing thread parallelism.
+    fn anchored_fast(
+        &self,
+        hay: &[u8],
+        start: usize,
+        vm: &Vm<'_>,
+    ) -> Result<Option<usize>, (usize, usize)> {
         let mut pc = self.start;
         let mut pos = start;
-        'fast: loop {
-            // Epsilon closure of a single pc.
+        loop {
             loop {
                 match &self.prog[pc] {
                     Inst::Jmp(to) => pc = *to,
@@ -1236,12 +1570,31 @@ impl Regex {
                         if vm.assert_ok(*a, hay, pos) {
                             pc = *to;
                         } else {
-                            return None;
+                            return Ok(None);
                         }
                     }
-                    Inst::Match => return Some(pos),
+                    Inst::Match => return Ok(Some(pos)),
                     Inst::Class(..) => break,
-                    Inst::Split(..) => break 'fast,
+                    Inst::Split(a, b) => {
+                        // Greedy star of one class whose exit is
+                        // Match (`\d+` tail): consume the whole
+                        // run; no shorter end can win because
+                        // Match is reachable at run end.
+                        if let Inst::Class(c, to) = &self.prog[*a] {
+                            if *to == pc && matches!(self.prog[*b], Inst::Match) {
+                                while pos < hay.len() && class_has(c, hay[pos]) {
+                                    pos += 1;
+                                }
+                                return Ok(Some(pos));
+                            }
+                        }
+                        // Lazy star / optional whose preferred
+                        // branch is Match: match ends here.
+                        if matches!(self.prog[*a], Inst::Match) {
+                            return Ok(Some(pos));
+                        }
+                        return Err((pc, pos));
+                    }
                 }
             }
             if let Inst::Class(c, to) = &self.prog[pc] {
@@ -1249,10 +1602,21 @@ impl Regex {
                     pc = *to;
                     pos += 1;
                 } else {
-                    return None;
+                    return Ok(None);
                 }
             }
         }
+    }
+
+    /// Pike VM anchored continuation from instruction `pc` at
+    /// `pos`; returns match end if matched.
+    fn run_anchored_pike(
+        &self,
+        hay: &[u8],
+        pc: usize,
+        mut pos: usize,
+        vm: &mut Vm<'_>,
+    ) -> Option<usize> {
         vm.reset();
         vm.add_thread(pc, hay, pos);
         let mut matched: Option<usize> = None;
@@ -1312,6 +1676,455 @@ impl Regex {
             pos += 1;
         }
         matched
+    }
+}
+
+// ---- Lazy DFA ------------------------------------------------------------
+//
+// Subset construction over priority-ordered Pike thread lists.
+// A DFA state is the ordered list of class/match instructions the
+// Pike VM would hold at a position; transitions are cached keyed
+// by (state, byte equivalence class, assertion context, inject).
+// Because thread order is preserved and a Match thread truncates
+// the state to the threads above it, leftmost-first semantics are
+// exact for alternation and lazy quantifiers too — this is the
+// Pike VM with its per-byte work memoized, not a longest-match
+// approximation. Unanchored search additionally propagates each
+// thread's match-start tag through the cached transition's source
+// map. State explosion is capped; on overflow callers fall back
+// to the Pike VM.
+
+const DFA_MAX_STATES: usize = 8192;
+
+struct DfaState {
+    pcs: Vec<usize>,
+    match_idx: Option<usize>,
+    trunc: Option<u32>, // state id of pcs[..match_idx]
+    /// Lazily built SIMD skip tables per inject flag: bytes whose
+    /// transition is NOT an identity self-loop. None = unknown,
+    /// Some(None) = no benefit, Some(Some(..)) = tables + set.
+    skip: [Option<Option<Box<DfaSkip>>>; 2],
+}
+
+/// SIMD skip data for one DFA state: bytes that are self-loops
+/// with a fixed source map (tag propagation is then a no-op when
+/// the runtime tag check passes).
+struct DfaSkip {
+    tables: ([u8; 32], [u8; 32]),
+    set: Class,
+    sources: Vec<i32>,
+}
+
+struct DfaTrans {
+    next: u32,
+    /// Per next-state thread: index into the current state's pcs,
+    /// or -1 for a freshly injected start thread.
+    sources: Vec<i32>,
+}
+
+struct Dfa<'r> {
+    re: &'r Regex,
+    states: Vec<DfaState>,
+    ids: std::collections::HashMap<Vec<usize>, u32>,
+    table: Vec<u32>, // state * stride + class * 32 + ctx * 2 + inject; 0 = unknown, else trans id + 1
+    stride: usize,
+    trans: Vec<DfaTrans>,
+    match_idx_arr: Vec<i32>, // per state, -1 = no Match thread
+    trans_next: Vec<u32>,
+    trans_fast: Vec<i64>,       // fast_mask, -1 = none
+    initial: [u32; 16],         // start closure per assertion context
+    pc_initial: Vec<[i32; 16]>, // closure(pc) per ctx, -1 = unknown
+    tags: Vec<usize>,
+    next_tags: Vec<usize>,
+    seen: Vec<u32>,
+    epoch: u32,
+    overflow: bool,
+}
+
+/// Assertion context at a position: bit0 at start, bit1 at end,
+/// bit2 word byte before, bit3 word byte after.
+fn ctx_at(hay: &[u8], pos: usize) -> u8 {
+    (pos == 0) as u8
+        | ((pos == hay.len()) as u8) << 1
+        | ((pos > 0 && is_word(hay[pos - 1])) as u8) << 2
+        | ((pos < hay.len() && is_word(hay[pos])) as u8) << 3
+}
+
+fn assert_ok_ctx(a: Assert, ctx: u8) -> bool {
+    match a {
+        Assert::StartText | Assert::StartLine => ctx & 1 != 0,
+        Assert::EndText | Assert::EndLine => ctx & 2 != 0,
+        Assert::WordB => (ctx & 4 != 0) != (ctx & 8 != 0),
+        Assert::NotWordB => (ctx & 4 != 0) == (ctx & 8 != 0),
+    }
+}
+
+impl<'r> Dfa<'r> {
+    fn new(re: &'r Regex) -> Dfa<'r> {
+        let stride = re.n_classes.max(1) * 32;
+        let mut d = Dfa {
+            re,
+            states: Vec::new(),
+            ids: std::collections::HashMap::new(),
+            table: Vec::new(),
+            stride,
+            trans: Vec::new(),
+            match_idx_arr: Vec::new(),
+            trans_next: Vec::new(),
+            trans_fast: Vec::new(),
+            initial: [0; 16],
+            pc_initial: vec![[-1; 16]; re.prog.len()],
+            tags: Vec::new(),
+            next_tags: Vec::new(),
+            seen: vec![0; re.prog.len()],
+            epoch: 0,
+            overflow: false,
+        };
+        d.intern(Vec::new()); // state 0 = dead
+        for ctx in 0..16u8 {
+            let (pcs, _) = d.closure(&[(re.start, -1)], ctx);
+            d.initial[ctx as usize] = d.intern(pcs);
+        }
+        d
+    }
+
+    fn intern(&mut self, pcs: Vec<usize>) -> u32 {
+        if let Some(&id) = self.ids.get(&pcs) {
+            return id;
+        }
+        if self.states.len() >= DFA_MAX_STATES {
+            self.overflow = true;
+            return 0;
+        }
+        let match_idx = pcs
+            .iter()
+            .position(|&pc| matches!(self.re.prog[pc], Inst::Match));
+        let id = self.states.len() as u32;
+        self.ids.insert(pcs.clone(), id);
+        self.match_idx_arr
+            .push(match_idx.map(|i| i as i32).unwrap_or(-1));
+        self.states.push(DfaState {
+            pcs,
+            match_idx,
+            trunc: None,
+            skip: [None, None],
+        });
+        self.table.resize(self.states.len() * self.stride, 0);
+        id
+    }
+
+    /// Epsilon closure of raw (pc, source) pairs in priority order.
+    fn closure(&mut self, raw: &[(usize, i32)], ctx: u8) -> (Vec<usize>, Vec<i32>) {
+        self.epoch += 1;
+        if self.epoch == u32::MAX {
+            self.seen.iter_mut().for_each(|s| *s = 0);
+            self.epoch = 1;
+        }
+        let epoch = self.epoch;
+        let mut pcs = Vec::new();
+        let mut sources = Vec::new();
+        let mut stack: Vec<(usize, i32)> = raw.iter().rev().copied().collect();
+        while let Some((pc, src)) = stack.pop() {
+            if self.seen[pc] == epoch {
+                continue;
+            }
+            self.seen[pc] = epoch;
+            match &self.re.prog[pc] {
+                Inst::Jmp(to) => stack.push((*to, src)),
+                Inst::Split(a, b) => {
+                    stack.push((*b, src));
+                    stack.push((*a, src));
+                }
+                Inst::Assert(a, to) => {
+                    if assert_ok_ctx(*a, ctx) {
+                        stack.push((*to, src));
+                    }
+                }
+                Inst::Class(..) | Inst::Match => {
+                    pcs.push(pc);
+                    sources.push(src);
+                }
+            }
+        }
+        (pcs, sources)
+    }
+
+    fn truncated(&mut self, state: u32) -> u32 {
+        if let Some(t) = self.states[state as usize].trunc {
+            return t;
+        }
+        let mi = self.states[state as usize].match_idx.unwrap_or(0);
+        let pcs = self.states[state as usize].pcs[..mi].to_vec();
+        let t = self.intern(pcs);
+        self.states[state as usize].trunc = Some(t);
+        t
+    }
+
+    #[inline]
+    fn ctx(&self, hay: &[u8], pos: usize) -> u8 {
+        if self.re.has_assert {
+            ctx_at(hay, pos)
+        } else {
+            0
+        }
+    }
+
+    /// Cached transition id for (state, byte, next ctx, inject).
+    #[inline]
+    fn transition(&mut self, state: u32, byte: u8, ctx: u8, inject: bool) -> usize {
+        let class = self.re.byte_class[byte as usize] as usize;
+        let idx = state as usize * self.stride + class * 32 + ctx as usize * 2 + inject as usize;
+        let cached = self.table[idx];
+        if cached != 0 {
+            return (cached - 1) as usize;
+        }
+        let mut raw: Vec<(usize, i32)> = Vec::new();
+        for (i, &pc) in self.states[state as usize].pcs.iter().enumerate() {
+            if let Inst::Class(c, to) = &self.re.prog[pc] {
+                if class_has(c, byte) {
+                    raw.push((*to, i as i32));
+                }
+            }
+        }
+        if inject {
+            raw.push((self.re.start, -1));
+        }
+        let (pcs, sources) = self.closure(&raw, ctx);
+        let next = self.intern(pcs);
+        let fast_mask = if sources.len() <= 64
+            && sources
+                .iter()
+                .enumerate()
+                .all(|(i, &src)| src == i as i32 || src < 0)
+        {
+            let mut mask = 0u64;
+            for (i, &src) in sources.iter().enumerate() {
+                if src < 0 {
+                    mask |= 1u64 << i;
+                }
+            }
+            Some(mask)
+        } else {
+            None
+        };
+        let id = self.trans.len();
+        self.trans_next.push(next);
+        self.trans_fast
+            .push(fast_mask.map(|m| m as i64).unwrap_or(-1));
+        self.trans.push(DfaTrans { next, sources });
+        let idx = state as usize * self.stride + class * 32 + ctx as usize * 2 + inject as usize;
+        self.table[idx] = (id + 1) as u32;
+        id
+    }
+
+    #[inline]
+    fn transition_cached(&mut self, state: u32, byte: u8, ctx: u8, inject: bool) -> usize {
+        let class = self.re.byte_class[byte as usize] as usize;
+        let idx =
+            state as usize * self.stride + (class << 5) + ((ctx as usize) << 1) + inject as usize;
+        let cached = self.table[idx];
+        if cached != 0 {
+            (cached - 1) as usize
+        } else {
+            self.transition(state, byte, ctx, inject)
+        }
+    }
+
+    /// Anchored longest-priority match end at `start`.
+    /// Err(()) on state overflow (caller falls back to Pike VM).
+    #[cfg(test)]
+    fn anchored(&mut self, hay: &[u8], start: usize) -> Result<Option<usize>, ()> {
+        let state = self.initial[self.ctx(hay, start) as usize];
+        self.anchored_state(hay, start, state)
+    }
+
+    /// Anchored match continuing from instruction `pc` at `pos`
+    /// (the straight-line fast path already consumed a prefix).
+    fn anchored_pc(&mut self, hay: &[u8], pos: usize, pc: usize) -> Result<Option<usize>, ()> {
+        let ctx = self.ctx(hay, pos);
+        let cached = self.pc_initial[pc][ctx as usize];
+        let state = if cached >= 0 {
+            cached as u32
+        } else {
+            let (pcs, _) = self.closure(&[(pc, -1)], ctx);
+            let id = self.intern(pcs);
+            self.pc_initial[pc][ctx as usize] = id as i32;
+            id
+        };
+        self.anchored_state(hay, pos, state)
+    }
+
+    fn anchored_state(
+        &mut self,
+        hay: &[u8],
+        start: usize,
+        mut state: u32,
+    ) -> Result<Option<usize>, ()> {
+        let mut pos = start;
+        let mut matched = None;
+        loop {
+            if self.match_idx_arr[state as usize] >= 0 {
+                matched = Some(pos);
+                state = self.truncated(state);
+                if state == 0 {
+                    break;
+                }
+            }
+            if pos >= hay.len() || state == 0 {
+                break;
+            }
+            let t = self.transition_cached(state, hay[pos], self.ctx(hay, pos + 1), false);
+            state = self.trans_next[t];
+            pos += 1;
+            if self.overflow {
+                return Err(());
+            }
+        }
+        Ok(matched)
+    }
+
+    /// Build (once) the skip tables for `state` under `inject`:
+    /// the set of bytes that change anything. A byte is skippable
+    /// when its transition is a self-loop whose source map is the
+    /// same for every skippable byte and contains no injection
+    /// source. Only for assertion-free patterns (constant ctx).
+    fn skip_tables(&mut self, state: u32, inject: bool) -> Option<&DfaSkip> {
+        if self.re.has_assert {
+            return None;
+        }
+        if self.states[state as usize].skip[inject as usize].is_none() {
+            let mut interesting: Class = [0; 4];
+            let mut skip_sources: Option<Vec<i32>> = None;
+            let mut uniform = true;
+            for b in 0..=255u8 {
+                let t = self.transition(state, b, 0, inject);
+                let tr = &self.trans[t];
+                let skippable = tr.next == state
+                    && tr.sources.len() == self.states[state as usize].pcs.len()
+                    && tr.sources.iter().all(|&src| src >= 0);
+                if skippable {
+                    match &skip_sources {
+                        None => skip_sources = Some(tr.sources.clone()),
+                        Some(prev) if *prev != tr.sources => uniform = false,
+                        _ => {}
+                    }
+                } else {
+                    class_set(&mut interesting, b);
+                }
+            }
+            let bits: u32 = interesting.iter().map(|w| w.count_ones()).sum();
+            let entry = if !uniform || bits == 0 || bits > 240 {
+                None
+            } else {
+                skip_sources.map(|sources| {
+                    Box::new(DfaSkip {
+                        tables: class_tables(&interesting),
+                        set: interesting,
+                        sources,
+                    })
+                })
+            };
+            self.states[state as usize].skip[inject as usize] = Some(entry);
+        }
+        self.states[state as usize].skip[inject as usize]
+            .as_ref()
+            .unwrap()
+            .as_deref()
+    }
+
+    /// Unanchored leftmost-first search at/after `from`, with
+    /// start-thread injection until a match is recorded.
+    fn search(&mut self, hay: &[u8], from: usize) -> Result<Option<(usize, usize)>, ()> {
+        let mut state = self.initial[self.ctx(hay, from) as usize];
+        let mut tags = std::mem::take(&mut self.tags);
+        let mut next_tags = std::mem::take(&mut self.next_tags);
+        tags.clear();
+        tags.resize(self.states[state as usize].pcs.len(), from);
+        let mut pos = from;
+        let mut matched: Option<(usize, usize)> = None;
+        let mut inject = true;
+        loop {
+            let mi = self.match_idx_arr[state as usize];
+            if mi >= 0 {
+                let mi = mi as usize;
+                matched = Some((tags[mi], pos));
+                state = self.truncated(state);
+                tags.truncate(mi);
+                inject = false;
+                if state == 0 {
+                    break;
+                }
+            }
+            if pos >= hay.len() {
+                break;
+            }
+            if state == 0 && !inject {
+                break;
+            }
+            // SIMD skip over bytes that are self-loops in this
+            // state with tag-invariant source maps (state, tags
+            // and match status unchanged by consuming them).
+            if hay.len() - pos >= 64 && self.states[state as usize].pcs.len() >= 2 {
+                let skip_to = match self.skip_tables(state, inject) {
+                    Some(skip)
+                        if skip
+                            .sources
+                            .iter()
+                            .enumerate()
+                            .all(|(i, &src)| tags[src as usize] == tags[i]) =>
+                    {
+                        find_in_set(&skip.set, &skip.tables, hay, pos)
+                    }
+                    _ => Some(pos),
+                };
+                match skip_to {
+                    Some(next_pos) if next_pos > pos => {
+                        pos = next_pos;
+                        continue;
+                    }
+                    None => {
+                        pos = hay.len();
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let t = self.transition_cached(state, hay[pos], self.ctx(hay, pos + 1), inject);
+            match self.trans_fast[t] {
+                mask if mask >= 0 => {
+                    let mask = mask as u64;
+                    let n = self.trans[t].sources.len();
+                    if tags.len() < n {
+                        tags.resize(n, pos + 1);
+                    } else {
+                        tags.truncate(n);
+                    }
+                    let mut m = mask;
+                    while m != 0 {
+                        let bit = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        tags[bit] = pos + 1;
+                    }
+                }
+                _ => {
+                    next_tags.clear();
+                    for &src in &self.trans[t].sources {
+                        next_tags.push(if src < 0 { pos + 1 } else { tags[src as usize] });
+                    }
+                    std::mem::swap(&mut tags, &mut next_tags);
+                }
+            }
+            state = self.trans_next[t];
+            pos += 1;
+            if self.overflow {
+                self.tags = tags;
+                self.next_tags = next_tags;
+                return Err(());
+            }
+        }
+        self.tags = tags;
+        self.next_tags = next_tags;
+        Ok(matched)
     }
 }
 
@@ -1543,5 +2356,132 @@ mod tests {
         assert_eq!(m(r"\d{4}-\d{2}-\d{2}", b"on 2026-12-28 ok"), Some((3, 13)));
         assert_eq!(m(r"ERROR|WARN|FATAL", b"xx WARN yy"), Some((3, 7)));
         assert_eq!(m(r".*ERROR.*", b"a ERROR b"), Some((0, 9)));
+    }
+    #[test]
+    fn dfa_matches_pike() {
+        // Lazy DFA must reproduce Pike leftmost-first semantics
+        // exactly, anchored at every start and unanchored.
+        let pats = [
+            r"status=\d+",
+            r"\d{4}-\d{2}-\d{2}",
+            r"ERROR|WARN|FATAL",
+            r".*ERROR.*",
+            r"(foo|foobar)",
+            r"a+?",
+            r"<.*?>",
+            r"(a|aa)+$",
+            r"\bword\b",
+            r"\Bord",
+            r"^abc",
+            r"abc$",
+            r"a{2,3}?",
+            r"[A-Z][a-z]+",
+            r"\w+@\w+",
+            r"x*y",
+            r"(ab)+c",
+            r"\d+\B",
+            r"a?a",
+            r"a*a",
+            r"\s+$",
+            r"^\s+",
+            r"colou?r",
+            r"(?:ab|a)b",
+            r"\d{2,3}\b",
+            r"[^a-z]+",
+            r".+",
+            r".*?",
+            r"z*",
+        ];
+        let hays: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"aaa",
+            b"status=200 status=404",
+            b"on 2026-12-28 ok",
+            b"xx WARN yy ERROR",
+            b"a ERROR b\nc ERROR d",
+            b"foobar",
+            b"<a><b>",
+            b"a word here swordfish",
+            b"abcdef",
+            b"xabc",
+            b"hi John Smith !",
+            b"mail bob@example x",
+            b"xxxy",
+            b"ababc",
+            b"123a",
+            b"color colour",
+            b"  pad  ",
+            b"ms=42 ms=7",
+            b"ABC123def",
+            b"zzzz",
+            b"\n\nERROR\n",
+        ];
+        for pat in pats {
+            let re = Regex::new(pat).unwrap();
+            assert!(re.dfa_ok, "{pat}");
+            let mut dfa = Dfa::new(&re);
+            let mut vm = Vm::new(&re.prog);
+            for hay in hays {
+                assert_eq!(
+                    dfa.search(hay, 0).unwrap(),
+                    re.run_search(hay, 0, &mut vm),
+                    "search {pat} on {hay:?}"
+                );
+                for start in 0..=hay.len() {
+                    assert_eq!(
+                        dfa.anchored(hay, start).unwrap(),
+                        re.run_anchored_pike(hay, re.start, start, &mut vm),
+                        "anchored {pat} at {start} on {hay:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_haystack_paths() {
+        // > 8192 bytes exercises DFA find; count always uses it.
+        let mut hay = Vec::new();
+        for i in 0..2000 {
+            hay.extend_from_slice(
+                format!("2026-12-28 INFO worker-1 status={} ms=3\n", 200 + i % 4).as_bytes(),
+            );
+        }
+        hay.extend_from_slice(b"2026-12-28 ERROR boom status=500\n");
+        let n = hay.len();
+        assert!(n > 8192);
+        assert_eq!(Regex::new(r"status=\d+").unwrap().count(&hay), 2001);
+        assert_eq!(Regex::new(r"\d{4}-\d{2}-\d{2}").unwrap().count(&hay), 2001);
+        assert_eq!(Regex::new(r"ERROR|WARN|FATAL").unwrap().count(&hay), 1);
+        assert_eq!(Regex::new(r".*ERROR.*").unwrap().count(&hay), 1);
+        assert_eq!(
+            Regex::new(r".*ERROR.*").unwrap().find(&hay),
+            Some((n - 33, n - 1))
+        );
+        assert_eq!(Regex::new(r"\d+").unwrap().count(&hay), 2000 * 6 + 4);
+    }
+
+    #[test]
+    fn first_set_scan_matches_scalar() {
+        let class = class_range(b'A', b'Z');
+        let tables = class_tables(&class);
+        let mut hay = vec![b'a'; 500];
+        hay[37] = b'Q';
+        hay[499] = b'Z';
+        assert_eq!(find_in_set(&class, &tables, &hay, 0), Some(37));
+        assert_eq!(find_in_set(&class, &tables, &hay, 38), Some(499));
+        assert_eq!(find_in_set(&class, &tables, &hay, 500), None);
+        // Nibble false positives must be verified away: set {0x01, 0x10}
+        // tables also flag 0x00 and 0x11.
+        let mut c: Class = [0; 4];
+        class_set(&mut c, 0x01);
+        class_set(&mut c, 0x10);
+        let t = class_tables(&c);
+        let hay2 = [0x00u8; 64];
+        assert_eq!(find_in_set(&c, &t, &hay2, 0), None);
+        let mut hay3 = [0x11u8; 64];
+        hay3[40] = 0x10;
+        assert_eq!(find_in_set(&c, &t, &hay3, 0), Some(40));
     }
 }
