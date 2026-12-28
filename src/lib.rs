@@ -961,9 +961,9 @@ where
 ///     init: Airlock { inner: false, outer: false, interlock: true },
 ///     actions: [
 ///         "open_inner" => |s: &Airlock| (!s.inner && !s.outer)
-///             .then(|| Airlock { inner: true, ..*s }),
+///             .then_some(Airlock { inner: true, ..*s }),
 ///         "open_outer" => |s: &Airlock| (!s.outer && !s.inner)
-///             .then(|| Airlock { outer: true, ..*s }),
+///             .then_some(Airlock { outer: true, ..*s }),
 ///     ],
 ///     invariant: |s: &Airlock| !(s.inner && s.outer),
 ///     bound: 100_000,
@@ -1037,13 +1037,13 @@ mod verify_tests {
             init: Airlock { inner: false, outer: false, interlock },
             actions: [
                 "open_inner" => |s: &Airlock| (!s.inner && (!s.interlock || !s.outer))
-                    .then(|| Airlock { inner: true, ..*s }),
+                    .then_some(Airlock { inner: true, ..*s }),
                 "open_outer" => |s: &Airlock| (!s.outer && (!s.interlock || !s.inner))
-                    .then(|| Airlock { outer: true, ..*s }),
+                    .then_some(Airlock { outer: true, ..*s }),
                 "close_inner" => |s: &Airlock| s.inner
-                    .then(|| Airlock { inner: false, ..*s }),
+                    .then_some(Airlock { inner: false, ..*s }),
                 "close_outer" => |s: &Airlock| s.outer
-                    .then(|| Airlock { outer: false, ..*s }),
+                    .then_some(Airlock { outer: false, ..*s }),
             ],
             invariant: |s: &Airlock| !(s.inner && s.outer),
             bound: 100_000,
