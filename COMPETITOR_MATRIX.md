@@ -1,8 +1,8 @@
 # Competitor matrix: every typedcaps operation vs every alternative
 
-2026-12-28, round 3. Target (Roshan): not only ripgrep — beat **all**
-existing frameworks, for **each individual operation**, everything
-working together. This file is the honest scoreboard: wins, losses,
+2026-12-28, round 3. Scope: each typedcaps operation compared
+against existing alternatives, individually and working together.
+This file is the honest scoreboard: wins, losses,
 and gaps, per operation. Numbers are min ms on a contended shared
 VM (1.5-core quota, other agents building); medians were often
 2-10x mins. Identical outputs asserted for every in-process race
