@@ -1,6 +1,6 @@
 # typedcaps
 
-[![crates.io](https://img.shields.io/crates/v/typedcaps.svg)](https://crates.io/crates/typedcaps) [![downloads](https://img.shields.io/crates/d/typedcaps.svg)](https://crates.io/crates/typedcaps) [![docs.rs](https://docs.rs/typedcaps/badge.svg)](https://docs.rs/typedcaps) [![CI](https://github.com/crabbyfiles/typedcaps/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/crabbyfiles/typedcaps/actions/workflows/ci.yml) [![license](https://img.shields.io/crates/l/typedcaps.svg)](LICENSE)
+[![crates.io](https://img.shields.io/crates/v/typedcaps.svg?style=flat&cacheSeconds=300)](https://crates.io/crates/typedcaps) [![downloads](https://img.shields.io/crates/d/typedcaps.svg?style=flat&cacheSeconds=300)](https://crates.io/crates/typedcaps) [![docs.rs](https://docs.rs/typedcaps/badge.svg?style=flat)](https://docs.rs/typedcaps) [![CI](https://github.com/crabbyfiles/typedcaps/actions/workflows/ci.yml/badge.svg?branch=main&style=flat)](https://github.com/crabbyfiles/typedcaps/actions/workflows/ci.yml) [![license](https://img.shields.io/crates/l/typedcaps.svg?style=flat&cacheSeconds=86400)](LICENSE)
 
 **Typed capabilities for Rust: declare what a function needs, prove what it does.**
 
