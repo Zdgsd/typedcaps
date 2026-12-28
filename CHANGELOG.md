@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-28
+
 ### Added
 - `fast::Regex`: general regular expressions (Thompson NFA / Pike
   VM, linear time, leftmost-first, byte-oriented). Literals, `.`,
