@@ -384,14 +384,34 @@ pub(crate) fn find_literal_spans(
     word: bool,
     first_only: bool,
 ) -> Option<Vec<(usize, usize)>> {
+    let mut out = Vec::new();
+    for_each_literal_span(data, pat, ci, word, &mut |a, b| {
+        out.push((a, b));
+        !first_only
+    })?;
+    Some(out)
+}
+
+/// Streaming literal span scan: same AVX2 pass as
+/// `find_literal_spans`, invoking `f(start, end)` per
+/// non-overlapping occurrence; `f` returns false to stop.
+/// `None` when AVX2 is unavailable or the pattern is empty.
+pub(crate) fn for_each_literal_span(
+    data: &[u8],
+    pat: &[u8],
+    ci: bool,
+    word: bool,
+    f: &mut impl FnMut(usize, usize) -> bool,
+) -> Option<()> {
     #[cfg(target_arch = "x86_64")]
     {
         if !pat.is_empty() && data.len() >= 64 && is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 runtime-checked; loads in-bounds below.
-            return Some(unsafe { find_literal_spans_avx2(data, pat, ci, word, first_only) });
+            unsafe { find_literal_spans_avx2(data, pat, ci, word, f) };
+            return Some(());
         }
     }
-    let _ = (data, pat, ci, word, first_only);
+    let _ = (data, pat, ci, word, f);
     None
 }
 
@@ -402,12 +422,11 @@ unsafe fn find_literal_spans_avx2(
     pat: &[u8],
     ci: bool,
     word: bool,
-    first_only: bool,
-) -> Vec<(usize, usize)> {
+    f: &mut impl FnMut(usize, usize) -> bool,
+) {
     use core::arch::x86_64::*;
-    let mut out: Vec<(usize, usize)> = Vec::new();
     if data.len() < pat.len() {
-        return out;
+        return;
     }
     let last = data.len() - pat.len();
     // Prefilter choice: (offset of checked bytes, teddy?)
@@ -430,7 +449,7 @@ unsafe fn find_literal_spans_avx2(
         let k = pat.len().min(3);
         let off = if pat.len() >= 3 { tri } else { 0 };
         (2u8, off, Teddy::new(&[pat], off, k, true))
-    } else if pat.len() >= 3 && byte_rarity(pat[anchor]) >= 40 {
+    } else if pat.len() >= 3 {
         (1u8, tri, None)
     } else {
         (0u8, anchor, None)
@@ -482,9 +501,8 @@ unsafe fn find_literal_spans_avx2(
                 if verify_at(data, cand, pat, ci)
                     && (!word || word_ok_at(data, cand, cand + pat.len()))
                 {
-                    out.push((cand, cand + pat.len()));
-                    if first_only {
-                        return out;
+                    if !f(cand, cand + pat.len()) {
+                        return;
                     }
                     pos = cand + pat.len();
                 } else if cand >= pos {
@@ -526,9 +544,8 @@ unsafe fn find_literal_spans_avx2(
             }
             if verify_at(data, cand, pat, ci) && (!word || word_ok_at(data, cand, cand + pat.len()))
             {
-                out.push((cand, cand + pat.len()));
-                if first_only {
-                    return out;
+                if !f(cand, cand + pat.len()) {
+                    return;
                 }
                 pos = cand + pat.len();
             } else if cand >= pos {
@@ -541,16 +558,14 @@ unsafe fn find_literal_spans_avx2(
     let mut cand = pos.max(i.saturating_sub(off));
     while cand <= last {
         if verify_at(data, cand, pat, ci) && (!word || word_ok_at(data, cand, cand + pat.len())) {
-            out.push((cand, cand + pat.len()));
-            if first_only {
-                return out;
+            if !f(cand, cand + pat.len()) {
+                return;
             }
             cand += pat.len();
         } else {
             cand += 1;
         }
     }
-    out
 }
 
 /// Multi-literal span scan in one Teddy pass (up to 8 patterns):
