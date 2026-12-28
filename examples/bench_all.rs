@@ -183,7 +183,7 @@ fn main() {
         init: Counter { n: 0 },
         actions: [
             "inc" => |s: &Counter| (s.n < 100_000).then(|| Counter { n: s.n + 1 }),
-            "reset" => |s: &Counter| (s.n > 0).then(|| Counter { n: 0 }),
+            "reset" => |s: &Counter| (s.n > 0).then_some(Counter { n: 0 }),
         ],
         invariant: |s: &Counter| s.n <= 100_000,
         bound: 1_000_000,
