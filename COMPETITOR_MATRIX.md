@@ -283,3 +283,38 @@ above. Absent-literal margins are small in absolute terms
 shape (frequent first byte, absent literal) is the robust
 win. fancy-regex still supports look-around/backreferences,
 which fast::Regex does not; shared subset only.
+
+## Round 11: alternation literal scan
+
+`ERROR|WARN|FATAL` was the round-10 loss (1.86 vs 1.75,
+within noise; a same-day rerun before this round measured
+1.64 vs 1.74). The multi-literal Teddy scan reloaded its six
+nibble tables from memory for every 32-byte block, always
+checked three byte positions, rebuilt the candidate verifier
+per candidate, and counting allocated a span vector. Fixes:
+tables held in registers for the whole pass with the checked
+position count as a const generic; position count chosen by
+alternative rarity (rare starting pairs such as uppercase
+level names check two positions, common-letter alternatives
+keep three); precomputed per-pattern verifiers; streaming
+count with no span allocation.
+
+Same setup (10MB log, count, 7 interleaved rounds, identical
+counts asserted, min ms; load ~3 on the 1.5-core quota,
+medians tracked mins):
+
+| pattern | count | round 11 | fancy-regex 0.22 | verdict |
+|---|---|---|---|---|
+| `ERROR\|WARN\|FATAL` | 5272 | **1.13** | 1.75 | WIN (was 1.86 vs 1.75 LOSS round 10) |
+| `zzqqx\d+` (no match) | 0 | 0.38 | **0.36** | LOSS this run (sub-ms, flips with noise; round 10 WIN 0.39 vs 0.42) |
+| `(foo\|bar\|baz)+qux` (no match) | 0 | **0.26** | 0.92 | WIN |
+| `.*status=\d+.*` | 120981 | **44.1** | 84.9 | WIN |
+| `worker-\d+` | 120981 | **4.18** | 14.02 | WIN |
+| `status=\d+` | 120981 | **4.18** | 14.07 | WIN |
+| `user=\w+` | 120981 | **6.22** | 19.56 | WIN |
+| `(\d+-?)+` | 887011 | **85.7** | 107.1 | WIN |
+
+Full 24-pattern table this run: 23/24 WIN, the one loss the
+sub-millisecond absent-literal scan above. fancy-regex still
+supports look-around/backreferences, which fast::Regex does
+not; shared subset only.

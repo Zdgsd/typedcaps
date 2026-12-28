@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   candidate verification, unrolled pair/triple absent scans,
   and streaming required-literal candidates for `.*<literal>`
   counts. Round 10 numbers in COMPETITOR_MATRIX.md.
+- `fast` multi-literal (alternation) scan: Teddy nibble tables
+  held in registers for the whole pass, checked-position count
+  chosen by alternative rarity (two for rare starting pairs,
+  three for common-letter alternatives), precomputed candidate
+  verifiers, and streaming count without span allocation
+  (`ERROR|WARN|FATAL` count 1.86 -> 1.13ms on the 10MB log
+  bench). Round 11 numbers in COMPETITOR_MATRIX.md.
 
 ## [0.1.3] - 2026-12-28
 

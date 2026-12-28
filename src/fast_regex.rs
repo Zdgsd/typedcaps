@@ -2295,8 +2295,15 @@ impl Regex {
             return 0;
         }
         if !self.alt_literals.is_empty() {
-            if let Some(spans) = self.alt_spans(haystack, 0, false) {
-                return spans.len() as u64;
+            let pats: Vec<&[u8]> = self.alt_literals.iter().map(|l| l.as_slice()).collect();
+            let mut n = 0u64;
+            if super::for_each_multi_literal_span(haystack, &pats, false, &mut |_, _| {
+                n += 1;
+                true
+            })
+            .is_some()
+            {
+                return n;
             }
             // Fallback: SIMD first-byte scan, literals in order.
             let mut firsts: Class = [0; 4];
