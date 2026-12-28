@@ -1,0 +1,97 @@
+# Competitor matrix: every typedcaps operation vs every alternative
+
+2026-12-28, round 3. Target (Roshan): not only ripgrep — beat **all**
+existing frameworks, for **each individual operation**, everything
+working together. This file is the honest scoreboard: wins, losses,
+and gaps, per operation. Numbers are min ms on a contended shared
+VM (1.5-core quota, other agents building); medians were often
+2-10x mins. Identical outputs asserted for every in-process race
+(hash/serialization formats differ by design, noted). Reproduce on
+a quiet machine per BENCHMARKING.md. Dataset: 50MB log
+(534,706 lines, 76,387 `ERROR`), 10k-file tree, 100k-200k records.
+
+Crate versions raced (offline registry cache): memchr 2.8.4,
+aho-corasick 1.1.5, regex 1.13.1, serde_json 1.0.157, toml 1.2.3,
+httparse 1.10.1, ignore 0.4.34, walkdir 2.5.1, globset 0.4.21,
+bincode 1.3.3, foldhash 0.2.0, rustc-hash 2.1.5. CLI: ripgrep
+(system), GNU grep/find/ls/cat/wc. Round 1-2 (OSS_BENCHMARKS.md):
+ripgrep 16.0.0, fd 10.5.2, tokei 15.0.0, bat 0.27.0 built from
+source; Blood 0.0.25.
+
+## Scoreboard
+
+| operation | alternatives | typedcaps | best alternative | verdict |
+|---|---|---|---|---|
+| literal count file 50MB | rg, grep | **16.0 par / 20.7 seq** (r2) | rg 33.5 | **WIN** |
+| literal count in-memory | memmem, regex, aho | seq 4.5-8.2, par 3.4-4.7 | **memmem 2.7-2.9** | LOSS seq; par ~tie |
+| memchr first/absent | memchr crate, std | 1.56 | **memchr 1.49** | ~tie (AVX-512 native path added) |
+| count byte / lines | memchr iter, wc, grep -c, tokei, scc, cloc | count_byte 3.1-3.7 | **memchr iter 1.3-1.7** | LOSS in-memory; WIN vs tokei (r1: 98 vs 1129, diff job) |
+| multi-pattern count | aho-corasick, regex alt | **22.5-25.4** | aho 41-87, regex 34-90 | **WIN** (new count_substrings) |
+| prefix+digits (`status=\d+`) | regex, fancy-regex | **16.6-18.2** | regex 32-34 | **WIN** (new count_prefix_digits) |
+| general regex | regex, fancy-regex | — | regex | **GAP: no regex engine** |
+| walk count+size 10k | fd, find, ls, ignore, walkdir, jwalk | **par 8.7-17.7, seq 22-23.5** | ignore par 17.7-21.0, walkdir 31-35, fd 87 (r1, prints paths), find CLI 10.4 (count only, no size) | **WIN** vs crates; find count-only not like-for-like |
+| cat/stream 50MB | bat, cat, std io::copy | 283.9 (r1) | bat 8611 (r1), cat CLI 9.0 to /dev/null (sendfile) | WIN vs bat; **LOSS vs cat/sendfile** |
+| JSON serialize item | serde_json, simd-json, json crate | **5.5** | serde_json reuse 6.1-11.8 | **WIN** (specialized writer) |
+| JSON parse field | serde_json struct/Value, simd-json | **3.2-4.9** | serde struct 14.4-17.6 | **WIN** (field extraction, not full parse) |
+| JSON string escape | serde_json | 4.6-5.5 | **serde_json 4.3-4.8** | ~tie / slight LOSS |
+| CSV sum column | csv crate, polars, plain | **5.9** | plain quote-aware 32.2 | WIN vs plain; csv/polars **untested** (not in offline cache) |
+| TOML field sum | toml, taplo | **0.006 scan** | toml full parse 0.81-0.86 | WIN (scan, not full parse); taplo untested |
+| HTTP head parse | httparse, hyper, axum, tokio | **20.9** (after single-scan rewrite) | httparse 20.5-26.7 | **WIN/tie** head-only; server throughput **untested** (needs load gen + quiet box) |
+| hash 50MB | foldhash, ahash, fxhash, xxhash, SipHash | 2.96 (was 19.6) | **foldhash 2.26-2.34**, fx 5.3, sip 18 | LOSS to foldhash, WIN vs fx/sip; ahash/xxhash untested (not cached) |
+| hash 100k small keys | foldhash, fx, SipHash | **0.27-0.29** | foldhash 0.38-0.41, fx 0.37-0.43, sip 2.3 | **WIN** |
+| glob `**/*.rs` 100k | globset, glob, wax | **1.7** (was 18.0) | globset 6.9 | **WIN** (new glob_match, common shapes; no braces/classes) |
+| serialize records 100k | bincode, rkyv, postcard | **varint 1.0** | bincode 1.6 | WIN vs bincode (new write/read_uvarint+zigzag; formats differ, varint smaller); rkyv untested, zero-copy read is a different job |
+| checker audit | clippy/manual, Blood effects | direct precise; transitive noise collapsed r2 | — | no direct competitor; seatbelt not sandbox |
+| capability tokens | plain Rust, Blood | ~1.0x plain (ZST) | Blood ergonomics | tie perf, WIN ergonomics-in-Rust |
+| binary size / compile | Blood, plain | 282KB opt-z, fastest compile (r1) | **Blood 275KB** | ~tie |
+
+## CLI races (spawn included, min/median ms, this round)
+
+| race | results |
+|---|---|
+| count ERROR 50MB | grep -c lines 23.9 (lines, not matches — different output), rg -F 30.3, rg 35.8, grep -o\|wc 116.9; typedcaps count example 16.0-20.7 (r2) |
+| walk list 10k | ls -R\|wc 10.1 (different output), find\|wc 10.4, rg --files\|wc 18.1; typedcaps walk count+size 8.7-17.7 in-process |
+| cat 50MB >/dev/null | cat 9.0 (sendfile); bat 8611 r1 (highlighting job) |
+| lines 50MB | wc -l 15.7, grep -c ^ 22.5, rg -c ^ 112.1; typedcaps count_byte 3.1-3.7 in-process |
+
+Not installed on this VM (not raced this round): ag, ack, fd, bat,
+tokei, scc, cloc — fd/bat/tokei numbers are round 1 built-from-
+source. ag/ack are grep-class tools; grep + rg bracket them.
+
+## What changed this round (optimizations + new operations)
+
+- `fast_hash` rewritten: 4-lane mum over 64B strides + small-input
+  paths. 50MB 19.6 -> 3.0ms; small keys 4.0 -> 0.27ms. **Output
+  values changed** (hash was never a stable format).
+- New `count_byte` (AVX2/AVX-512 mask-popcount line-count kernel).
+- New `count_substrings` (multi-pattern; sum-of-singles fast path
+  when patterns cannot overlap, leftmost-longest otherwise).
+- New `count_prefix_digits` (`status=\d+` shape, no regex engine).
+- New `glob_match` (`*`/`**`/`?`, allocation-free common shapes).
+- New `write_uvarint`/`read_uvarint`/`zigzag`/`unzigzag`.
+- `memchr` unrolled to 128B/iter; AVX-512BW paths for
+  memchr/count_byte/count_substring under
+  `cfg(target_feature = "avx512bw")` (build with
+  `-C target-cpu=native`; runtime detection would need rustc
+  >= 1.89 intrinsics, above MSRV 1.70 — documented tradeoff).
+- `write_json_string` SWAR clean-span fast-forward.
+- `parse_http_request_head` single-scan rewrite (no split/contains).
+
+## Honest gaps / next targets
+
+1. **memmem/memchr crate still wins** sequential in-memory search
+   and byte count (their AVX-512 Teddy/VBMI kernels + runtime
+   dispatch). Closing this needs either MSRV bump to 1.89+ for
+   runtime-detected AVX-512, or a Teddy implementation at AVX2
+   parity. Parallel typedcaps ties/wins wall-clock.
+2. **No general regex engine** (regex/fancy-regex unchallenged
+   beyond literal/multi/prefix-digits shapes).
+3. **foldhash wins large-input hash** by ~25%.
+4. **cat/sendfile wins streaming copy**; typedcaps has no
+   sendfile helper yet.
+5. Untested (offline cache / no load gen): simd-json, csv crate,
+   polars, taplo, ahash, xxhash, rkyv, jwalk, hyper/axum/tokio
+   server throughput, ag/ack/scc/cloc CLI.
+6. JSON string escape ~tie with serde_json; full JSON/TOML/CSV
+   parse (vs field extraction/scan) not attempted — different job,
+   claimed only as such.

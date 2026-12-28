@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Competitor matrix round 3 (COMPETITOR_MATRIX.md): every operation
+  vs every alternative (memchr/memmem/aho/regex, serde_json, toml,
+  httparse, ignore/walkdir, globset, bincode, foldhash/fx/SipHash,
+  rg/grep/find/cat/wc CLI). New `fast::count_byte`,
+  `count_substrings`, `count_prefix_digits`, `glob_match`,
+  `write_uvarint`/`read_uvarint`/`zigzag`; `fast_hash` 4-lane
+  rewrite (50MB 19.6->3.0ms, **hash values changed**); AVX-512BW
+  paths under compile-time target_feature; HTTP head single-scan.
+  Honest losses: memmem/memchr sequential, foldhash large hash,
+  cat/sendfile; no general regex engine yet.
 - Checker qualified-path resolution: transitive caps propagate only
   through scope-resolved callees (mod/impl/trait + file path);
   ambiguous/generic bare names produce no edge. Ripgrep audit

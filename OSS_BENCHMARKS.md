@@ -221,3 +221,15 @@ load generator), csv crate (not in offline registry cache),
 Blood equivalents for the new framework workloads (no
 serde/toml/http equivalents in Blood stdlib as of 0.0.25;
 round-1 Blood numbers above stand for search/walk/lines/cat).
+
+
+---
+
+## Round 3: full competitor matrix
+
+See [COMPETITOR_MATRIX.md](COMPETITOR_MATRIX.md) — every operation
+vs every alternative, wins/losses/gaps. Headlines: multi-pattern
+22.5 vs aho 41-87, prefix-digits 16.6 vs regex 32.5, glob 1.7 vs
+globset 6.9, varint serialize 1.0 vs bincode 1.6, small-key hash
+0.27 vs foldhash 0.38; losses: memmem 2.7 vs seq 4.5-8.2,
+memchr-iter 1.3 vs count_byte 3.1-3.7, foldhash 2.3 vs hash 3.0.

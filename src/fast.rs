@@ -22,6 +22,16 @@
 /// AVX2 (runtime-detected, x86_64) with SWAR fallback elsewhere.
 #[inline]
 pub fn memchr(needle: u8, haystack: &[u8], from: usize) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+    {
+        if haystack.len().saturating_sub(from) >= 64 {
+            // SAFETY: avx512bw enabled at compile time for this build
+            // (e.g. -C target-cpu=native); loads in-bounds. Runtime
+            // detection is not used because AVX-512 intrinsics need
+            // rustc >= 1.89, above this crate's MSRV.
+            return unsafe { memchr_avx512(needle, haystack, from) };
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if haystack.len().saturating_sub(from) >= 32 && is_x86_feature_detected!("avx2") {
@@ -33,12 +43,47 @@ pub fn memchr(needle: u8, haystack: &[u8], from: usize) -> Option<usize> {
     memchr_swar(needle, haystack, from)
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+#[target_feature(enable = "avx512bw")]
+unsafe fn memchr_avx512(needle: u8, haystack: &[u8], from: usize) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let pat = _mm512_set1_epi8(needle as i8);
+    let mut i = from;
+    while i + 64 <= haystack.len() {
+        // SAFETY: i+64 <= len.
+        let chunk = unsafe { _mm512_loadu_si512(haystack.as_ptr().add(i) as *const _) };
+        let mask = _mm512_cmpeq_epi8_mask(chunk, pat);
+        if mask != 0 {
+            return Some(i + mask.trailing_zeros() as usize);
+        }
+        i += 64;
+    }
+    memchr_swar(needle, haystack, i)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn memchr_avx2(needle: u8, haystack: &[u8], from: usize) -> Option<usize> {
     use core::arch::x86_64::*;
     let pat = _mm256_set1_epi8(needle as i8);
     let mut i = from;
+    while i + 128 <= haystack.len() {
+        // SAFETY: i+128 <= len, four in-bounds unaligned loads.
+        let mut masks = [0u32; 4];
+        for (k, off) in [0usize, 32, 64, 96].into_iter().enumerate() {
+            let chunk =
+                unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + off) as *const __m256i) };
+            masks[k] = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, pat)) as u32;
+        }
+        if masks.iter().any(|&m| m != 0) {
+            for (k, &m) in masks.iter().enumerate() {
+                if m != 0 {
+                    return Some(i + k * 32 + m.trailing_zeros() as usize);
+                }
+            }
+        }
+        i += 128;
+    }
     while i + 64 <= haystack.len() {
         // SAFETY: i+64 <= len, two in-bounds unaligned loads.
         let a = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i) as *const __m256i) };
@@ -353,6 +398,85 @@ unsafe fn count_range_avx2(
     (n, first, last_end)
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+#[target_feature(enable = "avx512bw")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn count_range_avx512(
+    haystack: &[u8],
+    pattern: &[u8],
+    range_start: usize,
+    range_end: usize,
+    mode: u8,
+    off: usize,
+) -> (u64, Option<usize>, usize) {
+    use core::arch::x86_64::*;
+    let last_start = haystack.len() - pattern.len();
+    let end = range_end.min(last_start + 1);
+    if range_start >= end {
+        return (0, None, range_start);
+    }
+    let pa = _mm512_set1_epi8(pattern[off] as i8);
+    let pb = _mm512_set1_epi8(pattern[(off + 1).min(pattern.len() - 1)] as i8);
+    let pc = _mm512_set1_epi8(pattern[(off + 2).min(pattern.len() - 1)] as i8);
+    let (mut n, mut pos) = (0u64, range_start);
+    let mut first = None;
+    let mut last_end = range_start;
+    let scan_start = range_start + off;
+    let scan_end = end + off;
+    let mut i = scan_start;
+    while i + 66 <= haystack.len() && i < scan_end {
+        // SAFETY: i+66 <= len; loads at i, i+1, i+2 in-bounds.
+        let x = unsafe { _mm512_loadu_si512(haystack.as_ptr().add(i) as *const _) };
+        let mut mask = _mm512_cmpeq_epi8_mask(x, pa);
+        if mode >= 1 {
+            let y = unsafe { _mm512_loadu_si512(haystack.as_ptr().add(i + 1) as *const _) };
+            mask &= _mm512_cmpeq_epi8_mask(y, pb);
+        }
+        if mode >= 2 {
+            let z = unsafe { _mm512_loadu_si512(haystack.as_ptr().add(i + 2) as *const _) };
+            mask &= _mm512_cmpeq_epi8_mask(z, pc);
+        }
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let cand = i + bit - off;
+            if cand < pos || cand >= end {
+                continue;
+            }
+            if &haystack[cand..cand + pattern.len()] == pattern {
+                if first.is_none() {
+                    first = Some(cand);
+                }
+                n += 1;
+                last_end = cand + pattern.len();
+                pos = last_end;
+            } else {
+                pos = cand + 1;
+            }
+        }
+        i += 64;
+    }
+    while pos < end {
+        let Some(cand) = find_candidate(haystack, pattern, pos) else {
+            break;
+        };
+        if cand >= end {
+            break;
+        }
+        if &haystack[cand..cand + pattern.len()] == pattern {
+            if first.is_none() {
+                first = Some(cand);
+            }
+            n += 1;
+            last_end = cand + pattern.len();
+            pos = last_end;
+        } else {
+            pos = cand + 1;
+        }
+    }
+    (n, first, last_end)
+}
+
 /// Count matches whose start lies in `[range_start, range_end)`,
 /// scanning greedily from `range_start`. Returns
 /// (count, first_match_start, last_match_end).
@@ -364,6 +488,32 @@ fn count_substring_range(
 ) -> (u64, Option<usize>, usize) {
     if pattern.is_empty() || haystack.len() < pattern.len() {
         return (0, None, range_start);
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+    {
+        if range_end.saturating_sub(range_start) >= 4096 {
+            let anchor = (0..pattern.len())
+                .min_by_key(|&i| byte_rarity(pattern[i]))
+                .unwrap_or(0);
+            let (mode, off) = if pattern.len() >= 3 && byte_rarity(pattern[anchor]) >= 40 {
+                let tri = (0..pattern.len() - 2)
+                    .min_by_key(|&i| {
+                        byte_rarity(pattern[i]) as u16
+                            + byte_rarity(pattern[i + 1]) as u16
+                            + byte_rarity(pattern[i + 2]) as u16
+                    })
+                    .unwrap_or(0);
+                (2u8, tri)
+            } else if pattern.len() == 2 && byte_rarity(pattern[anchor]) >= 40 {
+                (1u8, 0usize)
+            } else {
+                (0u8, anchor)
+            };
+            // SAFETY: compile-time avx512bw (see memchr).
+            return unsafe {
+                count_range_avx512(haystack, pattern, range_start, range_end, mode, off)
+            };
+        }
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -650,20 +800,50 @@ pub fn fast_hash(data: &[u8], seed: u64) -> u64 {
         let r = (a as u128).wrapping_mul(b as u128);
         (r as u64) ^ ((r >> 64) as u64)
     }
-    const P: u64 = 0xa0761d6478bd642f;
-    let mut h = seed ^ P ^ (data.len() as u64).wrapping_mul(0x9e3779b97f4a7c15);
-    let mut chunks = data.chunks_exact(16);
-    for c in &mut chunks {
-        let a = u64::from_le_bytes(c[..8].try_into().unwrap());
-        let b = u64::from_le_bytes(c[8..].try_into().unwrap());
-        h = mum(a ^ h, b ^ P);
+    #[inline]
+    fn read64(d: &[u8]) -> u64 {
+        u64::from_le_bytes(d[..8].try_into().unwrap())
     }
+    const P: u64 = 0xa0761d6478bd642f;
+    let len = data.len();
+    let mut h = seed ^ P ^ (len as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    if len <= 16 {
+        if len >= 8 {
+            let a = read64(data);
+            let b = read64(&data[len - 8..]);
+            return mum(a ^ h, b ^ P);
+        }
+        if len >= 4 {
+            let a = u32::from_le_bytes(data[..4].try_into().unwrap()) as u64;
+            let b = u32::from_le_bytes(data[len - 4..].try_into().unwrap()) as u64;
+            return mum((a << 32 | b) ^ h, P);
+        }
+        let mut a = 0u64;
+        for &b in data {
+            a = (a << 8) | b as u64;
+        }
+        return mum(a ^ h, P);
+    }
+    if len <= 64 {
+        let a = read64(data) ^ read64(&data[len - 16..]);
+        let b = read64(&data[8..]) ^ read64(&data[len - 8..]);
+        return mum(a ^ h, b ^ P);
+    }
+    // Four independent lanes over 64-byte strides break the serial
+    // mum dependency chain (foldhash/ahash territory).
+    let (mut h0, mut h1, mut h2, mut h3) = (h, h ^ P, h.rotate_left(17), h.rotate_left(41) ^ P);
+    let mut chunks = data.chunks_exact(64);
+    for c in &mut chunks {
+        h0 = mum(read64(c) ^ h0, read64(&c[8..]) ^ P);
+        h1 = mum(read64(&c[16..]) ^ h1, read64(&c[24..]) ^ P);
+        h2 = mum(read64(&c[32..]) ^ h2, read64(&c[40..]) ^ P);
+        h3 = mum(read64(&c[48..]) ^ h3, read64(&c[56..]) ^ P);
+    }
+    h = mum(h0 ^ h2, h1 ^ h3);
     let rem = chunks.remainder();
     if !rem.is_empty() {
-        let mut tail = [0u8; 16];
-        tail[..rem.len()].copy_from_slice(rem);
-        let a = u64::from_le_bytes(tail[..8].try_into().unwrap());
-        let b = u64::from_le_bytes(tail[8..].try_into().unwrap());
+        let a = read64(&data[len - 16..]);
+        let b = read64(&data[len - 8..]);
         h = mum(a ^ h, b ^ P);
     }
     mum(h, P)
@@ -1006,6 +1186,21 @@ pub fn write_json_string(buf: &mut String, s: &str) {
     let bytes = s.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
+    // SWAR fast-forward over clean 8-byte spans (no quote/backslash/
+    // control byte); the byte loop below handles the dirty span.
+    while i + 8 <= bytes.len() {
+        let x = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let has = |v: u64| {
+            let y = x ^ v;
+            y.wrapping_sub(0x0101_0101_0101_0101) & !y & 0x8080_8080_8080_8080
+        };
+        let ctrl = x.wrapping_sub(0x2020_2020_2020_2020) & !x & 0x8080_8080_8080_8080;
+        if has(0x2222_2222_2222_2222) | has(0x5c5c_5c5c_5c5c_5c5c) | ctrl == 0 {
+            i += 8;
+            continue;
+        }
+        break;
+    }
     while i < bytes.len() {
         let b = bytes[i];
         if b < 0x20 || b == b'"' || b == b'\\' {
@@ -1115,37 +1310,73 @@ fn parse_i64(bytes: &[u8]) -> Option<i64> {
 /// incomplete/malformed. Header values are not materialized —
 /// use [`http_header`] to fetch one by name.
 pub fn parse_http_request_head(data: &[u8]) -> Option<(&[u8], &[u8], u8, usize)> {
-    let line_end = memchr(b'\n', data, 0)?;
-    let line = data[..line_end]
-        .strip_suffix(b"\r")
-        .unwrap_or(&data[..line_end]);
-    let mut parts = line.split(|&b| b == b' ');
-    let method = parts.next()?;
-    let path = parts.next()?;
-    let version = parts.next()?;
-    if method.is_empty() || path.is_empty() || parts.next().is_some() {
+    // Single byte scan: request line, then header lines to blank.
+    let mut i = 0usize;
+    let sp1 = loop {
+        match *data.get(i)? {
+            b' ' => break i,
+            b'\n' | b'\r' => return None,
+            _ => i += 1,
+        }
+    };
+    if sp1 == 0 {
         return None;
     }
+    let method = &data[..sp1];
+    i = sp1 + 1;
+    let sp2 = loop {
+        match *data.get(i)? {
+            b' ' => break i,
+            b'\n' | b'\r' => return None,
+            _ => i += 1,
+        }
+    };
+    if sp2 == sp1 + 1 {
+        return None;
+    }
+    let path = &data[sp1 + 1..sp2];
+    let version = data.get(sp2 + 1..sp2 + 9)?;
     let minor = match version {
         b"HTTP/1.0" => 0,
         b"HTTP/1.1" => 1,
         _ => return None,
     };
+    i = sp2 + 9;
+    if data.get(i) == Some(&b'\r') {
+        i += 1;
+    }
+    if data.get(i) != Some(&b'\n') {
+        return None;
+    }
+    i += 1;
     let mut headers = 0usize;
-    let mut pos = line_end + 1;
     loop {
-        let end = memchr(b'\n', data, pos)?;
-        let hline = data[pos..end]
-            .strip_suffix(b"\r")
-            .unwrap_or(&data[pos..end]);
-        if hline.is_empty() {
-            return Some((method, path, minor, headers));
+        if data.get(i) == Some(&b'\r') {
+            i += 1;
         }
-        if !hline.contains(&b':') {
+        match data.get(i) {
+            Some(b'\n') => return Some((method, path, minor, headers)),
+            None => return None,
+            _ => {}
+        }
+        let mut colon = false;
+        loop {
+            match *data.get(i)? {
+                b'\n' => {
+                    i += 1;
+                    break;
+                }
+                b':' => {
+                    colon = true;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        if !colon {
             return None;
         }
         headers += 1;
-        pos = end + 1;
     }
 }
 
@@ -1206,5 +1437,326 @@ mod tests2 {
         assert_eq!(http_header(req, b"x-missing"), None);
         assert_eq!(parse_http_request_head(b"GET / HTTP/1.1\r\n"), None);
         assert_eq!(parse_http_request_head(b"BAD\r\n\r\n"), None);
+    }
+}
+
+/// Count occurrences of a single byte. AVX2 mask-popcount scan
+/// (no per-hit iteration), SWAR fallback. This is the line-count
+/// kernel (`count_byte(data, b'\n')`).
+pub fn count_byte(haystack: &[u8], needle: u8) -> u64 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+    {
+        if haystack.len() >= 64 {
+            // SAFETY: compile-time avx512bw (see memchr).
+            return unsafe { count_byte_avx512(haystack, needle) };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if haystack.len() >= 32 && is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime-checked; loads in-bounds.
+            return unsafe { count_byte_avx2(haystack, needle) };
+        }
+    }
+    let mut n = 0u64;
+    let broadcast = u64::from_ne_bytes([needle; 8]);
+    let mut chunks = haystack.chunks_exact(8);
+    for c in &mut chunks {
+        let x = u64::from_le_bytes(c.try_into().unwrap()) ^ broadcast;
+        let found = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        n += found.count_ones() as u64;
+    }
+    n + chunks.remainder().iter().filter(|&&b| b == needle).count() as u64
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+#[target_feature(enable = "avx512bw")]
+unsafe fn count_byte_avx512(haystack: &[u8], needle: u8) -> u64 {
+    use core::arch::x86_64::*;
+    let pat = _mm512_set1_epi8(needle as i8);
+    let mut n = 0u64;
+    let mut i = 0usize;
+    let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
+    while i + 256 <= haystack.len() {
+        // SAFETY: i+256 <= len.
+        let c0 = unsafe { _mm512_loadu_si512(haystack.as_ptr().add(i) as *const _) };
+        let c1 = unsafe { _mm512_loadu_si512(haystack.as_ptr().add(i + 64) as *const _) };
+        let c2 = unsafe { _mm512_loadu_si512(haystack.as_ptr().add(i + 128) as *const _) };
+        let c3 = unsafe { _mm512_loadu_si512(haystack.as_ptr().add(i + 192) as *const _) };
+        n0 += _mm512_cmpeq_epi8_mask(c0, pat).count_ones() as u64;
+        n1 += _mm512_cmpeq_epi8_mask(c1, pat).count_ones() as u64;
+        n2 += _mm512_cmpeq_epi8_mask(c2, pat).count_ones() as u64;
+        n3 += _mm512_cmpeq_epi8_mask(c3, pat).count_ones() as u64;
+        i += 256;
+    }
+    n += n0 + n1 + n2 + n3;
+    while i + 64 <= haystack.len() {
+        // SAFETY: i+64 <= len.
+        let chunk = unsafe { _mm512_loadu_si512(haystack.as_ptr().add(i) as *const _) };
+        n += _mm512_cmpeq_epi8_mask(chunk, pat).count_ones() as u64;
+        i += 64;
+    }
+    n + haystack[i..].iter().filter(|&&b| b == needle).count() as u64
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn count_byte_avx2(haystack: &[u8], needle: u8) -> u64 {
+    use core::arch::x86_64::*;
+    let pat = _mm256_set1_epi8(needle as i8);
+    let mut n = 0u64;
+    let mut i = 0usize;
+    while i + 128 <= haystack.len() {
+        // SAFETY: i+128 <= len, four in-bounds unaligned loads.
+        for off in [0usize, 32, 64, 96] {
+            let chunk =
+                unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + off) as *const __m256i) };
+            n += (_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, pat)) as u32).count_ones() as u64;
+        }
+        i += 128;
+    }
+    while i + 32 <= haystack.len() {
+        // SAFETY: i+32 <= len.
+        let chunk = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i) as *const __m256i) };
+        n += (_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, pat)) as u32).count_ones() as u64;
+        i += 32;
+    }
+    n + haystack[i..].iter().filter(|&&b| b == needle).count() as u64
+}
+
+/// Count non-overlapping occurrences of any of `patterns`
+/// (leftmost match wins; ties broken by longest pattern, then
+/// order). Single pass with a first-byte table — the multi-pattern
+/// counterpart of [`count_substring`], vs aho-corasick / regex
+/// alternation. Empty patterns are ignored.
+pub fn count_substrings(haystack: &[u8], patterns: &[&[u8]]) -> u64 {
+    let pats: Vec<&[u8]> = patterns.iter().copied().filter(|p| !p.is_empty()).collect();
+    if pats.is_empty() || haystack.is_empty() {
+        return 0;
+    }
+    if pats.len() == 1 {
+        return count_substring(haystack, pats[0]);
+    }
+    // If no two patterns can overlap (no suffix of one is a prefix
+    // of another, incl. itself handled by count_substring), the
+    // leftmost-longest count is exactly the sum of single counts,
+    // each with the AVX2 Teddy-lite kernel.
+    let overlaps = pats.iter().any(|a| {
+        pats.iter().any(|b| {
+            let max = a.len().min(b.len().saturating_sub(1));
+            (1..=max).any(|k| a[a.len() - k..] == b[..k])
+                || (a.len() != b.len() && (a.starts_with(b) || b.starts_with(a)))
+        })
+    });
+    if !overlaps {
+        return pats.iter().map(|p| count_substring(haystack, p)).sum();
+    }
+    let mut first = [false; 256];
+    for p in &pats {
+        first[p[0] as usize] = true;
+    }
+    let (mut n, mut i) = (0u64, 0usize);
+    while i < haystack.len() {
+        if first[haystack[i] as usize] {
+            let mut best = 0usize;
+            for p in &pats {
+                if p.len() > best && haystack[i..].starts_with(p) {
+                    best = p.len();
+                }
+            }
+            if best > 0 {
+                n += 1;
+                i += best;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Glob match: `*` (any run except `/`), `**` (any run incl `/`),
+/// `?` (single byte except `/`), literal otherwise. Byte-wise,
+/// no allocation. Vs globset for the common path-pattern cases.
+pub fn glob_match(pattern: &[u8], path: &[u8]) -> bool {
+    fn seg_match(pat: &[u8], s: &[u8]) -> bool {
+        let (mut p, mut i) = (0usize, 0usize);
+        let (mut star_p, mut star_i) = (usize::MAX, 0usize);
+        while i < s.len() {
+            if p < pat.len() && pat[p] == b'*' {
+                star_p = p;
+                star_i = i;
+                p += 1;
+            } else if p < pat.len() && (pat[p] == s[i] || pat[p] == b'?') {
+                p += 1;
+                i += 1;
+            } else if star_p != usize::MAX {
+                p = star_p + 1;
+                star_i += 1;
+                i = star_i;
+            } else {
+                return false;
+            }
+        }
+        while p < pat.len() && pat[p] == b'*' {
+            p += 1;
+        }
+        p == pat.len()
+    }
+    // Fast path: `**/<seg>` matches the basename segment only.
+    if let Some(rest) = pattern.strip_prefix(b"**/") {
+        if !rest.contains(&b'/') {
+            let base = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+            return seg_match(rest, base);
+        }
+    }
+    if pattern == b"**" {
+        return true;
+    }
+    if !pattern.contains(&b'/') {
+        return !path.contains(&b'/') && seg_match(pattern, path);
+    }
+    fn rec(pats: &[&[u8]], segs: &[&[u8]]) -> bool {
+        if pats.is_empty() {
+            return segs.is_empty();
+        }
+        if pats[0] == b"**" {
+            return (0..=segs.len()).any(|k| rec(&pats[1..], &segs[k..]));
+        }
+        !segs.is_empty() && seg_match(pats[0], segs[0]) && rec(&pats[1..], &segs[1..])
+    }
+    let pats: Vec<&[u8]> = pattern.split(|&b| b == b'/').collect();
+    let segs: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
+    rec(&pats, &segs)
+}
+
+/// Append `v` as unsigned LEB128 varint (bincode/postcard-style
+/// compact integer). Returns bytes written.
+pub fn write_uvarint(buf: &mut Vec<u8>, mut v: u64) -> usize {
+    let start = buf.len();
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            buf.push(b);
+            break;
+        }
+        buf.push(b | 0x80);
+    }
+    buf.len() - start
+}
+
+/// Read unsigned LEB128 varint; returns (value, bytes consumed).
+pub fn read_uvarint(data: &[u8]) -> Option<(u64, usize)> {
+    let (mut v, mut shift) = (0u64, 0u32);
+    for (i, &b) in data.iter().enumerate() {
+        if shift >= 64 {
+            return None;
+        }
+        v |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some((v, i + 1));
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// Zigzag encode signed to unsigned (for [`write_uvarint`]).
+#[inline]
+pub fn zigzag(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+/// Inverse of [`zigzag`].
+#[inline]
+pub fn unzigzag(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ -((v & 1) as i64)
+}
+
+/// Count `prefix` immediately followed by one or more ASCII digits
+/// (e.g. `count_prefix_digits(data, b"status=")` — the common
+/// regex `status=\d+` shape without a regex engine).
+pub fn count_prefix_digits(haystack: &[u8], prefix: &[u8]) -> u64 {
+    if prefix.is_empty() {
+        return 0;
+    }
+    let anchor = (0..prefix.len())
+        .min_by_key(|&i| byte_rarity(prefix[i]))
+        .unwrap_or(0);
+    let (mut n, mut pos) = (0u64, 0usize);
+    while let Some(hit) = memchr(prefix[anchor], haystack, pos + anchor) {
+        if hit < anchor {
+            break;
+        }
+        let start = hit - anchor;
+        let after = start + prefix.len();
+        if haystack[start..].starts_with(prefix)
+            && haystack
+                .get(after)
+                .map(|b| b.is_ascii_digit())
+                .unwrap_or(false)
+        {
+            n += 1;
+            pos = after;
+            while pos < haystack.len() && haystack[pos].is_ascii_digit() {
+                pos += 1;
+            }
+        } else {
+            pos = start + 1;
+        }
+    }
+    n
+}
+
+#[cfg(test)]
+mod tests3 {
+    use super::*;
+
+    #[test]
+    fn count_byte_and_multi() {
+        assert_eq!(count_byte(b"a\nb\n\nc", b'\n'), 3);
+        assert_eq!(count_byte(&vec![b'x'; 100_003], b'x'), 100_003);
+        assert_eq!(count_byte(b"", b'x'), 0);
+        let hay = b"ERROR x WARN y INFO z ERROR";
+        assert_eq!(count_substrings(hay, &[b"ERROR", b"WARN", b"INFO"]), 4);
+        assert_eq!(count_substrings(b"aaaa", &[b"aa", b"aaa"]), 1); // leftmost-longest: aaa, then lone a
+    }
+
+    #[test]
+    fn glob_cases() {
+        assert!(glob_match(b"**/*.rs", b"src/mod/file.rs"));
+        assert!(glob_match(b"**/*.rs", b"file.rs"));
+        assert!(!glob_match(b"**/*.rs", b"src/file.txt"));
+        assert!(glob_match(b"*.rs", b"file.rs"));
+        assert!(!glob_match(b"*.rs", b"src/file.rs"));
+        assert!(glob_match(b"src/*/f?.txt", b"src/a/f1.txt"));
+        assert!(!glob_match(b"src/*/f?.txt", b"src/a/b/f1.txt"));
+        assert!(glob_match(b"**", b"a/b/c"));
+        assert!(glob_match(b"exact", b"exact"));
+        assert!(!glob_match(b"exact", b"exact2"));
+    }
+
+    #[test]
+    fn varint_roundtrip() {
+        for v in [0u64, 1, 127, 128, 300, 16_384, u64::MAX / 3, u64::MAX] {
+            let mut buf = Vec::new();
+            let n = write_uvarint(&mut buf, v);
+            assert_eq!(n, buf.len());
+            assert_eq!(read_uvarint(&buf), Some((v, n)));
+        }
+        assert_eq!(read_uvarint(&[0x80]), None);
+        for v in [0i64, -1, 1, -64, 64, i64::MIN + 1, i64::MAX] {
+            assert_eq!(unzigzag(zigzag(v)), v);
+        }
+    }
+
+    #[test]
+    fn prefix_digits() {
+        assert_eq!(
+            count_prefix_digits(b"status=200 x status=404 status=abc status=", b"status="),
+            2
+        );
+        assert_eq!(count_prefix_digits(b"", b"status="), 0);
     }
 }
