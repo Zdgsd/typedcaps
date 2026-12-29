@@ -1,6 +1,6 @@
 [package]
 name = "typedcaps"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 rust-version = "1.70"
 description = "Typed capabilities for Rust: declare what a function needs, prove what it does."

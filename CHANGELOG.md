@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-28
+
 ### Changed
 - `fast` literal search: shared rarest-pair/triple prefilter
   for span/count/find scans (absent-literal patterns like
