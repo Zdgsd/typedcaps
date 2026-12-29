@@ -22,6 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   verifiers, and streaming count without span allocation
   (`ERROR|WARN|FATAL` count 1.86 -> 1.13ms on the 10MB log
   bench). Round 11 numbers in COMPETITOR_MATRIX.md.
+- `fast` literal scans (span/multi/count/pair/triple memchr):
+  empty-block OR fast path, software prefetch removed, and
+  alignr-shifted pair/triple compares (one load per block
+  instead of overlapping shifted loads). Absent-literal count
+  `zzqqx\d+` 0.38 -> 0.29ms on the 10MB log bench; full
+  24-pattern table vs fancy-regex 24/24 in the cleanest run.
+  Round 12 numbers in COMPETITOR_MATRIX.md.
 
 ## [0.1.3] - 2026-12-28
 

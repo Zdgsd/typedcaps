@@ -263,6 +263,34 @@ pub(crate) fn memchr_pair(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<
     None
 }
 
+/// `cur` shifted left by `n` bytes (1 or 2), pulling the tail
+/// bytes from `next`: result[j] = data[at + j + n] when `cur`
+/// holds data[at..at+32] and `next` data[at+32..at+64]. One
+/// load per block plus permute/alignr beats a second overlapping
+/// shifted load per block in absent-literal scans. The permute
+/// fixes alignr's 128-bit lane boundary.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn shift1(
+    cur: core::arch::x86_64::__m256i,
+    next: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+    _mm256_alignr_epi8(_mm256_permute2x128_si256(cur, next, 0x21), cur, 1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn shift2(
+    cur: core::arch::x86_64::__m256i,
+    next: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+    _mm256_alignr_epi8(_mm256_permute2x128_si256(cur, next, 0x21), cur, 2)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn memchr_pair_avx2(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {
@@ -272,15 +300,22 @@ unsafe fn memchr_pair_avx2(a: u8, b: u8, haystack: &[u8], from: usize) -> Option
     let mut i = from;
     // 128-byte unrolled absent scan: independent blocks keep the
     // load/compare ports busy instead of serializing on movemask.
-    while i + 129 <= haystack.len() {
+    while i + 160 <= haystack.len() {
+        // SAFETY: i+160 <= len; the five block loads (four
+        // scanned plus the shift tail) are in-bounds.
+        let blocks = [
+            unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i) as *const __m256i) },
+            unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + 32) as *const __m256i) },
+            unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + 64) as *const __m256i) },
+            unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + 96) as *const __m256i) },
+            unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + 128) as *const __m256i) },
+        ];
         let mut masks = [0u32; 4];
         for (k, m) in masks.iter_mut().enumerate() {
-            let at = i + k * 32;
-            // SAFETY: at+33 <= i+129 <= len, both loads in-bounds.
-            let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at) as *const __m256i) };
-            let y = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at + 1) as *const __m256i) };
+            // SAFETY: AVX2 checked by caller.
+            let y = unsafe { shift1(blocks[k], blocks[k + 1]) };
             *m = _mm256_movemask_epi8(_mm256_and_si256(
-                _mm256_cmpeq_epi8(x, pa),
+                _mm256_cmpeq_epi8(blocks[k], pa),
                 _mm256_cmpeq_epi8(y, pb),
             )) as u32;
         }
@@ -346,16 +381,22 @@ unsafe fn memchr_triple_avx2(a: u8, b: u8, c: u8, haystack: &[u8], from: usize) 
         _mm256_set1_epi8(c as i8),
     );
     let mut i = from;
-    while i + 130 <= haystack.len() {
+    while i + 160 <= haystack.len() {
+        // SAFETY: i+160 <= len; five block loads in-bounds.
+        let blocks = [
+            unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i) as *const __m256i) },
+            unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + 32) as *const __m256i) },
+            unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + 64) as *const __m256i) },
+            unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + 96) as *const __m256i) },
+            unsafe { _mm256_loadu_si256(haystack.as_ptr().add(i + 128) as *const __m256i) },
+        ];
         let mut masks = [0u32; 4];
         for (k, m) in masks.iter_mut().enumerate() {
-            let at = i + k * 32;
-            // SAFETY: at+34 <= i+130 <= len, three loads in-bounds.
-            let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at) as *const __m256i) };
-            let y = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at + 1) as *const __m256i) };
-            let z = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at + 2) as *const __m256i) };
+            // SAFETY: AVX2 checked by caller.
+            let y = unsafe { shift1(blocks[k], blocks[k + 1]) };
+            let z = unsafe { shift2(blocks[k], blocks[k + 1]) };
             *m = _mm256_movemask_epi8(_mm256_and_si256(
-                _mm256_and_si256(_mm256_cmpeq_epi8(x, pa), _mm256_cmpeq_epi8(y, pb)),
+                _mm256_and_si256(_mm256_cmpeq_epi8(blocks[k], pa), _mm256_cmpeq_epi8(y, pb)),
                 _mm256_cmpeq_epi8(z, pc),
             )) as u32;
         }
@@ -623,34 +664,48 @@ unsafe fn find_literal_spans_avx2(
     let scan_end = last + off + 1; // candidate checked-byte positions < scan_end
     let mut pos = from; // next match start allowed
     let mut i = from + off;
-    // 128-byte unrolled main loop with software prefetch ahead.
-    while i + 128 + 2 < data.len() && i < scan_end {
-        // SAFETY: i+130 < len; prefetch is a hint, any address ok.
-        unsafe { _mm_prefetch(ptr.add(i + 1024) as *const i8, _MM_HINT_T0) };
+    // 128-byte unrolled main loop. No software prefetch: it
+    // measured slower than the hardware prefetcher on in-cache
+    // data, and the scan is sequential either way.
+    while i + 160 <= data.len() && i < scan_end {
         let mut masks = [0u32; 4];
-        for (blk, m) in masks.iter_mut().enumerate() {
-            let at = i + blk * 32;
-            *m = match mode {
-                3 => match &teddy {
-                    // SAFETY: at+32+k-1 <= i+96+32+2 < len.
+        if mode == 3 {
+            for (blk, m) in masks.iter_mut().enumerate() {
+                let at = i + blk * 32;
+                *m = match &teddy {
+                    // SAFETY: at+32+k-1 <= i+96+32+2 < i+160 <= len.
                     Some(t) => unsafe { t.mask_at(ptr, at) },
                     None => 0,
-                },
-                _ => {
-                    // SAFETY: at+34 <= i+130 < len.
-                    let x = unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) };
-                    let mut eq = _mm256_cmpeq_epi8(x, pa);
-                    if mode >= 1 {
-                        let y = unsafe { _mm256_loadu_si256(ptr.add(at + 1) as *const __m256i) };
-                        eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(y, pb));
-                    }
-                    if mode >= 2 {
-                        let z = unsafe { _mm256_loadu_si256(ptr.add(at + 2) as *const __m256i) };
-                        eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(z, pc));
-                    }
-                    _mm256_movemask_epi8(eq) as u32
+                };
+            }
+        } else {
+            // SAFETY: i+160 <= len; five block loads in-bounds.
+            let blocks = [
+                unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) },
+                unsafe { _mm256_loadu_si256(ptr.add(i + 32) as *const __m256i) },
+                unsafe { _mm256_loadu_si256(ptr.add(i + 64) as *const __m256i) },
+                unsafe { _mm256_loadu_si256(ptr.add(i + 96) as *const __m256i) },
+                unsafe { _mm256_loadu_si256(ptr.add(i + 128) as *const __m256i) },
+            ];
+            for (blk, m) in masks.iter_mut().enumerate() {
+                let mut eq = _mm256_cmpeq_epi8(blocks[blk], pa);
+                if mode >= 1 {
+                    // SAFETY: AVX2 checked by caller.
+                    let y = unsafe { shift1(blocks[blk], blocks[blk + 1]) };
+                    eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(y, pb));
                 }
-            };
+                if mode >= 2 {
+                    let z = unsafe { shift2(blocks[blk], blocks[blk + 1]) };
+                    eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(z, pc));
+                }
+                *m = _mm256_movemask_epi8(eq) as u32;
+            }
+        }
+        // Absent-literal fast path: one OR test instead of
+        // enumerating four empty masks per 128 bytes.
+        if masks[0] | masks[1] | masks[2] | masks[3] == 0 {
+            i += 128;
+            continue;
         }
         for (blk, mut mask) in masks.into_iter().enumerate() {
             while mask != 0 {
@@ -876,12 +931,14 @@ unsafe fn multi_scan<const K: usize>(
         true
     };
     while i + 128 + 2 < data.len() && i <= last {
-        // SAFETY: i+130 < len; prefetch is a hint.
-        unsafe { _mm_prefetch(ptr.add(i + 1024) as *const i8, _MM_HINT_T0) };
         let mut masks = [0u32; 4];
         for (blk, m) in masks.iter_mut().enumerate() {
             // SAFETY: block end + K - 1 <= i+96+32+2 < len.
             *m = mask_at(ptr, i + blk * 32);
+        }
+        if masks[0] | masks[1] | masks[2] | masks[3] == 0 {
+            i += 128;
+            continue;
         }
         for (blk, mut mask) in masks.into_iter().enumerate() {
             while mask != 0 {
@@ -1006,8 +1063,8 @@ pub fn count_substring(haystack: &[u8], pattern: &[u8]) -> u64 {
 /// Whole-buffer AVX2 scan for `count_substring_range`: one pass
 /// over 32-byte chunks, iterating candidate bits from the compare
 /// mask instead of re-entering memchr per candidate (the memchr
-/// crate's advantage). Mode: 0 = anchor byte at `off`, 1 = triple
-/// starting at `off`, 2 = pair starting at `off`.
+/// crate's advantage). Mode: 0 = anchor byte at `off`, 1 = pair
+/// starting at `off`, 2 = triple starting at `off`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
@@ -1036,29 +1093,36 @@ unsafe fn count_range_avx2(
     let scan_start = range_start + off;
     let scan_end = end + off;
     let mut i = scan_start;
-    // 128-byte unrolled blocks: independent loads/compares keep
-    // the load ports busy on mmap'd data; prefetch ahead hides
-    // page-walk / TLB latency on large single files.
-    while i + 128 + 2 < haystack.len() && i < scan_end {
-        // SAFETY: i+130 < len; prefetch is a hint, any address ok.
-        unsafe { _mm_prefetch(haystack.as_ptr().add(i + 1024) as *const i8, _MM_HINT_T0) };
+    // 128-byte unrolled blocks, alignr-shifted compares, no
+    // software prefetch (measured slower than the hardware
+    // prefetcher on in-cache data; scan is sequential).
+    while i + 160 <= haystack.len() && i < scan_end {
+        // SAFETY: i+160 <= len; five block loads in-bounds.
+        let ptr = haystack.as_ptr();
+        let blocks = [
+            unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) },
+            unsafe { _mm256_loadu_si256(ptr.add(i + 32) as *const __m256i) },
+            unsafe { _mm256_loadu_si256(ptr.add(i + 64) as *const __m256i) },
+            unsafe { _mm256_loadu_si256(ptr.add(i + 96) as *const __m256i) },
+            unsafe { _mm256_loadu_si256(ptr.add(i + 128) as *const __m256i) },
+        ];
         let mut masks = [0u32; 4];
         for (blk, m) in masks.iter_mut().enumerate() {
-            let at = i + blk * 32;
-            // SAFETY: at+34 <= i+130 < len; loads at at, at+1, at+2.
-            let x = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at) as *const __m256i) };
-            let mut eq = _mm256_cmpeq_epi8(x, pa);
+            let mut eq = _mm256_cmpeq_epi8(blocks[blk], pa);
             if mode >= 1 {
-                let y =
-                    unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at + 1) as *const __m256i) };
+                // SAFETY: AVX2 checked by caller.
+                let y = unsafe { shift1(blocks[blk], blocks[blk + 1]) };
                 eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(y, pb));
             }
             if mode >= 2 {
-                let z =
-                    unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at + 2) as *const __m256i) };
+                let z = unsafe { shift2(blocks[blk], blocks[blk + 1]) };
                 eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(z, pc));
             }
             *m = _mm256_movemask_epi8(eq) as u32;
+        }
+        if masks[0] | masks[1] | masks[2] | masks[3] == 0 {
+            i += 128;
+            continue;
         }
         for (blk, mut mask) in masks.into_iter().enumerate() {
             while mask != 0 {
@@ -1923,7 +1987,13 @@ mod tests {
             b"aa",
         ] {
             let mut with_hits = hay.clone();
-            for at in [0usize, 31, 32, 127, 128, 4096] {
+            // Lane (16), block (32) and unroll (128) boundaries:
+            // the alignr-shifted compares must not drop or
+            // invent candidates where checked bytes cross them.
+            for at in [
+                0usize, 13, 14, 15, 16, 29, 30, 31, 32, 33, 62, 63, 64, 65, 94, 95, 96, 97, 125,
+                126, 127, 128, 129, 4096,
+            ] {
                 with_hits[at..at + pat.len()].copy_from_slice(pat);
             }
             let tail = with_hits.len() - pat.len();

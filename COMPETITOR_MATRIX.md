@@ -318,3 +318,48 @@ Full 24-pattern table this run: 23/24 WIN, the one loss the
 sub-millisecond absent-literal scan above. fancy-regex still
 supports look-around/backreferences, which fast::Regex does
 not; shared subset only.
+
+## Round 12: absent-literal scan kernel
+
+`zzqqx\d+` was the round-11 loss (0.38 vs 0.36, sub-ms).
+Profiling the scan path against the crate's own kernels showed
+the streaming span scan was ~35% slower than the plain
+pair-memchr absent scan over the same data (0.38 vs 0.28ms):
+it enumerated four masks per 128-byte block even when all were
+zero, issued a software prefetch every block, and paid a
+second overlapping shifted load per block for the pair/triple
+compare. Fixes, applied to the span, multi-literal, count and
+pair/triple memchr scans: one OR test skips the candidate loop
+for empty blocks; software prefetch removed (measured slower
+than the hardware prefetcher on in-cache data, scan is
+sequential); shifted compares now derive the +1/+2 views from
+the already-loaded blocks via permute/alignr (one load per
+block, lane boundary corrected), with differential tests at
+lane/block/unroll boundaries.
+
+Quiet-machine rerun attempted repeatedly; the VM stayed
+contended (load 2.4-8.8 on the 1.5-core quota across attempts).
+The table below is the cleanest run (load ~2.4-2.8, medians
+tracked mins); the same 24/24 outcome held in a second run
+under load ~7-9. Same setup (10MB log, count, 7 interleaved
+rounds, identical counts asserted, min ms):
+
+| pattern | count | round 12 | fancy-regex 0.22 | verdict |
+|---|---|---|---|---|
+| `zzqqx\d+` (no match) | 0 | **0.29** | 0.33 | WIN (was 0.38 vs 0.36 LOSS round 11) |
+| `(foo\|bar\|baz)+qux` (no match) | 0 | **0.25** | 0.93 | WIN |
+| `ERROR\|WARN\|FATAL` | 5272 | **0.83** | 1.77 | WIN |
+| `\bERROR\b` | 1230 | **0.39** | 0.51 | WIN |
+| `.*ERROR.*` | 1230 | **1.47** | 32.81 | WIN |
+| `worker-\d+` | 120981 | **4.44** | 14.25 | WIN |
+| `status=\d+` | 120981 | **4.37** | 14.22 | WIN |
+| `user=\w+` | 120981 | **6.38** | 20.44 | WIN |
+| `.*status=\d+.*` | 120981 | **43.46** | 82.98 | WIN |
+| `(\d+-?)+` | 887011 | **83.86** | 108.84 | WIN |
+
+Full 24-pattern table this run: 24/24 WIN. The absent-literal
+margin is still small in absolute terms (sub-millisecond) and
+could flip on a differently loaded machine; the kernel gap
+behind the earlier flips is closed. fancy-regex still
+supports look-around/backreferences, which fast::Regex does
+not; shared subset only.
