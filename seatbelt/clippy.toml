@@ -1,0 +1,96 @@
+# typedcaps seatbelt: clippy disallowed-methods/types/macros pack.
+#
+# Use: copy this file to your workspace root as clippy.toml (or
+# point CLIPPY_CONF_DIR at this directory) and deny the lints:
+#
+#   cargo clippy --all-targets -- \
+#     -D clippy::disallowed_methods \
+#     -D clippy::disallowed_types \
+#     -D clippy::disallowed_macros
+#
+# Clippy resolves real paths (HIR), so it catches aliases,
+# renames, grouped/glob imports, and qualified paths that a
+# lexical scan misses. It still cannot see inside dependencies,
+# proc-macro expansions from other crates, build.rs, or FFI,
+# and this denylist must be maintained against std growth.
+# It is a seatbelt layer for cooperative code, NOT a sandbox.
+# Pair with `typedcaps-check --seatbelt` (scripts/seatbelt.sh)
+# and `#![forbid(unsafe_code)]` in consumer crates.
+#
+# Allowlisting: put the ambient call in one audited module and
+# `#[allow(clippy::disallowed_methods)]` there, greppably — or
+# better, route it through a strict capability token instead.
+
+disallowed-methods = [
+    # Fs
+    "std::fs::read",
+    "std::fs::read_to_string",
+    "std::fs::write",
+    "std::fs::remove_file",
+    "std::fs::remove_dir",
+    "std::fs::remove_dir_all",
+    "std::fs::create_dir",
+    "std::fs::create_dir_all",
+    "std::fs::rename",
+    "std::fs::copy",
+    "std::fs::metadata",
+    "std::fs::symlink_metadata",
+    "std::fs::read_dir",
+    "std::fs::canonicalize",
+    "std::fs::hard_link",
+    "std::fs::set_permissions",
+    "std::fs::File::open",
+    "std::fs::File::create",
+    "std::fs::File::options",
+    "std::fs::OpenOptions::new",
+    # Env
+    "std::env::var",
+    "std::env::var_os",
+    "std::env::vars",
+    "std::env::vars_os",
+    "std::env::args",
+    "std::env::args_os",
+    "std::env::set_var",
+    "std::env::remove_var",
+    "std::env::current_dir",
+    "std::env::set_current_dir",
+    "std::env::temp_dir",
+    "std::env::current_exe",
+    # Exec / Host
+    "std::process::Command::new",
+    "std::process::exit",
+    "std::process::abort",
+    "std::process::id",
+    # Net
+    "std::net::TcpStream::connect",
+    "std::net::TcpListener::bind",
+    "std::net::UdpSocket::bind",
+    "std::net::UdpSocket::connect",
+    # Clock / Host
+    "std::time::SystemTime::now",
+    "std::time::Instant::now",
+    "std::thread::sleep",
+    "std::thread::spawn",
+    "std::io::stdin",
+    "std::io::stdout",
+    "std::io::stderr",
+]
+
+disallowed-types = [
+    "std::fs::File",
+    "std::fs::OpenOptions",
+    "std::fs::ReadDir",
+    "std::process::Command",
+    "std::net::TcpStream",
+    "std::net::TcpListener",
+    "std::net::UdpSocket",
+]
+
+# Compile-time reads are capability use too.
+disallowed-macros = [
+    "std::include_str",
+    "std::include_bytes",
+    "std::include",
+    "std::env",
+    "std::option_env",
+]

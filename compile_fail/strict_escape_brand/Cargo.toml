@@ -1,0 +1,9 @@
+[package]
+name = "compile-fail-strict_escape_brand"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+typedcaps = { path = "../.." }
+
+[workspace]

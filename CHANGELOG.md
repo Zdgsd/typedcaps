@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Strict typestate capability mode (`typedcaps::strict`,
+  opt-in; crate-root tokens unchanged): unforgeable scoped
+  tokens (Fs root confinement incl. symlink escapes,
+  Env/Net/Exec allowlists), minting only via
+  `unsafe { Root::ambient() }`, typestate `Builder::provide`
+  with branded lifetimes (caps cannot escape or mix roots),
+  `Needs<Cap>` bounds so undeclared use is E0277 with a custom
+  `#[diagnostic::on_unimplemented]` message, attenuation
+  (`subscope`/`subset`/`read_only`), revocation epochs
+  (`Revoker`), `strict_needs!` macro_rules sugar (incl.
+  `async fn`), and a std-only `block_on` for the
+  async-inside-provide pattern. Compile-fail proofs in
+  `compile_fail/strict_*`; runtime tests in `tests/strict.rs`;
+  `examples/strict_caps.rs`. Compile-time discipline for
+  cooperative code, seatbelt-closed — not a sandbox.
+- Seatbelt tooling: `seatbelt/clippy.toml` disallowed
+  methods/types/macros pack (HIR path resolution) +
+  `scripts/seatbelt.sh` CI gate with `--self-test`, and
+  `seatbelt/README.md` documenting limits. Checker upgrades:
+  `use`-tree alias resolution (renames, grouped/plain leaf
+  imports, globs), same-file `macro_rules!` propagation,
+  `include_str!`/`env!` compile-time reads, `Root::ambient`
+  mint sites, `--seatbelt`/`--require-forbid-unsafe`/`--json`
+  flags, strict `Needs<Cap>` declaration recognition.
+
+### Changed
+- MSRV 1.70 -> 1.78 (`#[diagnostic::on_unimplemented]`
+  stabilized in 1.78; strict-mode diagnostics depend on it).
+- `compile_fail/*` manifests gained empty `[workspace]` tables
+  (the bench workspace had broken `check_compile_fail.sh`).
+
 ## [0.1.5] - 2026-12-28
 
 ### Added

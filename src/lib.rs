@@ -23,7 +23,14 @@
 //! 3. **Property tests** — [`prop_test!`] generates a `#[test]` that runs
 //!    a property over deterministic seeds and, on failure, shrinks the
 //!    input and reports the smallest failing seed and shrunk input.
-//! 4. **View aliases** — [`View`], [`ViewStr`], [`ViewSlice`] etc. are
+//! 4. **Strict typestate mode** ([`strict`], opt-in) —
+//!    unforgeable scoped tokens, `unsafe`-only minting,
+//!    typestate `provide`, branded lifetimes, attenuation,
+//!    revocation; undeclared use is E0277. Sugar:
+//!    [`strict_needs!`]. Seatbelt tooling (`typedcaps-check
+//!    --seatbelt` + `seatbelt/clippy.toml`) closes the ambient
+//!    `std` gap for cooperative code. Not a sandbox.
+//! 5. **View aliases** — [`View`], [`ViewStr`], [`ViewSlice`] etc. are
 //!    plain type aliases for references, so call sites write no
 //!    lifetimes (signatures still name `'a` once — see [`longer`]).
 //!
@@ -39,10 +46,14 @@
 //! * **Macros cannot police function bodies.** A function with no
 //!   declared needs can still call `std::fs::read` directly. The token
 //!   is a convention the compiler enforces at the *call boundary* only.
-//! * **Tokens are copyable and escapable.** They are `Copy` ZSTs; once
-//!   granted inside `provide!`, a token can be duplicated, stored, or
-//!   returned out of the scope. There is no linearity, revocation, or
-//!   attenuation (e.g. read-only vs. read-write `Fs`).
+//! * **Crate-root tokens are copyable and escapable.** They are
+//!   `Copy` ZSTs; once granted inside `provide!`, a token can be
+//!   duplicated, stored, or returned out of the scope. The opt-in
+//!   [`strict`] mode is the answer where that matters:
+//!   unforgeable, branded, scoped, attenuable, revocable — still
+//!   not a sandbox (ambient safe `std` bypasses any token; the
+//!   seatbelt + `forbid(unsafe_code)` + dep/build audit are
+//!   load-bearing premises, stated in [`strict`]).
 //! * **Verification is bounded.** [`verify!`] model-checks finite
 //!   declared-action models and [`prop_test!`] samples seeds; neither
 //!   proves arbitrary program properties. Refinements are runtime
@@ -805,6 +816,7 @@ pub fn first<'a, T>(xs: ViewSlice<'a, T>) -> Option<View<'a, T>> {
 
 pub mod fast;
 pub mod search;
+pub mod strict;
 
 #[cfg(test)]
 mod tests {

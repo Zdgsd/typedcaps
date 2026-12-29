@@ -2,7 +2,7 @@
 name = "typedcaps"
 version = "0.1.5"
 edition = "2021"
-rust-version = "1.70"
+rust-version = "1.78"
 description = "Typed capabilities for Rust: declare what a function needs, prove what it does."
 license = "MIT"
 repository = "https://github.com/crabbyfiles/typedcaps"

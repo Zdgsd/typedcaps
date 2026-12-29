@@ -5,16 +5,37 @@
 //! `env::var`, `SystemTime::now`, ...) and transitive use through calls
 //! to other scanned functions (required caps propagate to callers).
 //!
-//! Declared caps come from `needs! { fn f() needs Fs -> T }` and from
-//! token parameters (`fn f(fs: Fs)`). Escape hatch, greppable:
-//! `// typedcaps: allow Fs` on the line above a function.
-//! `provide!` / `Confirm::grant` mint sites warn unless marked
-//! `// typedcaps: allow-mint`; `--strict-mint` makes them errors.
+//! Declared caps come from `needs! { fn f() needs Fs -> T }`,
+//! `strict_needs! { fn f() needs (fs: Fs) as ctx }`, strict
+//! `Needs<Fs<'b>>` bounds, and token parameters (`fn f(fs: Fs)`).
+//! Escape hatch, greppable: `// typedcaps: allow Fs` on the line
+//! above a function. `provide!` / `Confirm::grant` /
+//! `Root::ambient` mint sites warn unless marked
+//! `// typedcaps: allow-mint` (same or preceding line);
+//! `--strict-mint` makes them errors. `--seatbelt` is
+//! `--strict-mint` plus `--require-forbid-unsafe` (some scanned
+//! crate root must carry `#![forbid(unsafe_code)]`). `--json`
+//! emits machine-readable diagnostics for CI.
 //!
-//! This is a lexical checker, not rustc: it cannot see through macros
-//! that expand to forbidden paths, trait-method dispatch, or FFI.
-//! It is a seatbelt for first-party code, not a sandbox. See README
-//! for the syn/proc-macro tradeoff analysis.
+//! Alias resolution covers `use` trees: renames
+//! (`use std::fs as f`, `use std::fs::read_to_string as rd`),
+//! grouped imports, plain leaf imports called bare, and globs
+//! (`use std::fs::*`). Same-file `macro_rules!` definitions are
+//! treated as pseudo-functions: caps used in a macro body
+//! propagate to invocation sites. Compile-time reads
+//! (`include_str!`/`include_bytes!`/`include!` = Fs,
+//! `env!`/`option_env!` = Env) are flagged.
+//!
+//! This is a lexical checker, not rustc/HIR: it cannot see
+//! through proc-macros, macros defined in other crates,
+//! trait-method dispatch, re-export alias chains
+//! (`use crate::f as g`), or FFI, and `use` aliases are
+//! file-scoped (an alias imported in one function can flag a
+//! same-named call elsewhere in the file). The clippy pack in
+//! `seatbelt/` resolves real paths and catches what lexical
+//! scanning misses; run both (scripts/seatbelt.sh). It is a
+//! seatbelt for cooperative first-party code, never a sandbox
+//! for adversarial code. See seatbelt/README.md for limits.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -43,6 +64,10 @@ fn forbidden(cap: &str) -> &'static [&'static str] {
             "File::create",
             "File::options",
             "OpenOptions::",
+            // compile-time file reads are filesystem access
+            "include_str!(",
+            "include_bytes!(",
+            "include!(",
         ],
         "Net" => &[
             "std::net",
@@ -50,6 +75,8 @@ fn forbidden(cap: &str) -> &'static [&'static str] {
             "TcpListener::",
             "UdpSocket::",
             "ToSocketAddrs",
+            "UnixStream::",
+            "UnixListener::",
         ],
         "Exec" => &["std::process", "process::Command", "Command::new"],
         "Env" => &[
@@ -61,9 +88,21 @@ fn forbidden(cap: &str) -> &'static [&'static str] {
             "env::current_dir",
             "env::temp_dir",
             "var_os(",
+            // compile-time env reads are environment access
+            "env!(",
+            "option_env!(",
         ],
         "Clock" => &["SystemTime::now", "Instant::now", "thread::sleep"],
-        "Host" => &["std::process::id", "process::id("],
+        "Host" => &[
+            "std::process::id",
+            "process::id(",
+            "process::exit",
+            "process::abort",
+            "std::io::stdin",
+            "std::io::stdout",
+            "std::io::stderr",
+            "thread::spawn",
+        ],
         _ => &[],
     }
 }
@@ -81,6 +120,9 @@ struct FnInfo {
     allowed: BTreeSet<String>,
     body: String,     // comment/string-stripped, whitespace kept
     body_line: usize, // line where body starts
+    /// macro_rules! pseudo-function: propagates caps to
+    /// invocation sites but is not itself diagnosed.
+    is_macro: bool,
 }
 
 #[derive(Debug)]
@@ -324,13 +366,15 @@ fn extract_fns(file: &Path, original: &str, stripped: &str) -> Vec<FnInfo> {
             continue;
         }
         let name: String = chars[name_start..j].iter().collect();
-        // skip generics <...>
+        // generics <...> (kept: `C: Needs<Fs<'b>>` declares Fs)
         let mut k = j;
         while k < chars.len() && chars[k].is_whitespace() {
             k += 1;
         }
+        let mut generics = String::new();
         if k < chars.len() && chars[k] == '<' {
             if let Some(end) = match_delim(&chars, k, '<', '>') {
+                generics = chars[k..=end].iter().collect();
                 k = end + 1;
             }
         }
@@ -369,10 +413,17 @@ fn extract_fns(file: &Path, original: &str, stripped: &str) -> Vec<FnInfo> {
         let body: String = chars[bs..=body_end].iter().collect();
         let body_line = stripped[..char_byte(stripped, bs)].matches('\n').count() + 1;
 
-        // declared caps: token params + needs list in tail
+        // declared caps: token params, strict Needs<Cap> bounds
+        // (generics, params, or where-clause tail), and the
+        // needs list in the tail (needs!/strict_needs!)
         let mut declared = BTreeSet::new();
         for cap in CAPS {
-            if word_present(&params, cap) {
+            if word_present(&params, cap)
+                || generics.contains(&format!("Needs<{cap}"))
+                || generics.contains(&format!("Needs<strict::{cap}"))
+                || tail.contains(&format!("Needs<{cap}"))
+                || tail.contains(&format!("Needs<strict::{cap}"))
+            {
                 declared.insert(cap.to_string());
             }
         }
@@ -414,6 +465,7 @@ fn extract_fns(file: &Path, original: &str, stripped: &str) -> Vec<FnInfo> {
             allowed,
             body,
             body_line,
+            is_macro: false,
         });
         i = bs + 1; // descend: nested fns also extracted
     }
@@ -447,35 +499,286 @@ fn normalize(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// `use std::fs as f;` style aliases: alias name -> capability.
-/// Catches the classic evasion `use std::fs as f; f::read(..)`.
-fn extract_aliases(stripped: &str) -> Vec<(String, String)> {
+/// Resolved `use` aliases for one file.
+#[derive(Debug, Default, Clone)]
+struct Aliases {
+    /// Module aliases: `alias::...` is capability use.
+    qualified: Vec<(String, String)>,
+    /// Leaf imports: bare `name(` or `name::...` is capability use.
+    bare: Vec<(String, String)>,
+}
+
+/// Capability for a resolved `std::...` path, if ambient.
+fn cap_for_path(path: &[String]) -> Option<&'static str> {
+    let seg: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
+    match seg.as_slice() {
+        ["std", "fs", ..] => Some("Fs"),
+        ["std", "net", ..] => Some("Net"),
+        ["std", "os", "unix", "net", ..] => Some("Net"),
+        ["std", "env", "consts", ..] => Some("Host"),
+        ["std", "env", ..] => Some("Env"),
+        ["std", "process", "id"] => Some("Host"),
+        ["std", "process", "exit"] | ["std", "process", "abort"] => Some("Host"),
+        ["std", "process", ..] => Some("Exec"),
+        ["std", "time", "SystemTime", ..] | ["std", "time", "Instant", ..] => Some("Clock"),
+        ["std", "thread", "sleep"] => Some("Clock"),
+        ["std", "thread", "spawn"] => Some("Host"),
+        ["std", "io", "stdin"] | ["std", "io", "stdout"] | ["std", "io", "stderr"] => Some("Host"),
+        _ => None,
+    }
+}
+
+/// Known leaf names brought in by a glob import of a module.
+fn glob_leaves(path: &[String]) -> &'static [&'static str] {
+    let seg: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
+    match seg.as_slice() {
+        ["std", "fs"] => &[
+            "read",
+            "read_to_string",
+            "write",
+            "remove_file",
+            "remove_dir",
+            "remove_dir_all",
+            "create_dir",
+            "create_dir_all",
+            "rename",
+            "copy",
+            "metadata",
+            "symlink_metadata",
+            "read_dir",
+            "canonicalize",
+            "hard_link",
+            "set_permissions",
+            "File",
+            "OpenOptions",
+        ],
+        ["std", "env"] => &[
+            "var",
+            "var_os",
+            "vars",
+            "vars_os",
+            "args",
+            "args_os",
+            "set_var",
+            "remove_var",
+            "current_dir",
+            "set_current_dir",
+            "temp_dir",
+            "current_exe",
+        ],
+        ["std", "net"] => &["TcpStream", "TcpListener", "UdpSocket", "ToSocketAddrs"],
+        ["std", "process"] => &["Command", "exit", "abort", "id"],
+        ["std", "time"] => &["SystemTime", "Instant"],
+        ["std", "thread"] => &["sleep", "spawn"],
+        ["std", "io"] => &["stdin", "stdout", "stderr"],
+        _ => &[],
+    }
+}
+
+/// Split a use-tree list on top-level commas.
+fn split_top_level(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    for line in stripped.lines() {
-        let norm = normalize(line);
-        let Some(use_pos) = norm.find("use") else {
-            continue;
-        };
-        let rest = &norm[use_pos + 3..];
-        let Some(as_pos) = rest.find("as") else {
-            continue;
-        };
-        let path = &rest[..as_pos];
-        let alias: String = rest[as_pos + 2..]
-            .chars()
-            .take_while(|c| is_ident(*c))
-            .collect();
-        if alias.is_empty() {
-            continue;
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
         }
-        for cap in CAPS {
-            if forbidden(cap)
-                .iter()
-                .any(|p| path.contains(p.trim_end_matches("::").trim_end_matches('(')))
-            {
-                out.push((alias.clone(), cap.to_string()));
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// Parse one use tree (the part after `use`, before `;`) into
+/// aliases. Handles renames, grouped imports, `self`, and globs:
+/// `std::fs as f`, `std::fs::{self as f, read_to_string as rd}`,
+/// `std::env::*`, plain `std::fs::read_to_string`.
+fn parse_use_tree(tree: &str, prefix: &[String], out: &mut Aliases) {
+    let tree = tree.trim();
+    if tree.is_empty() {
+        return;
+    }
+    if let Some(inner) = tree.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
+        for part in split_top_level(inner) {
+            parse_use_tree(part, prefix, out);
+        }
+        return;
+    }
+    if let Some(pos) = tree.find("::{") {
+        let mut next: Vec<String> = prefix.to_vec();
+        next.extend(
+            tree[..pos]
+                .split("::")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        );
+        parse_use_tree(&tree[pos + 2..], &next, out);
+        return;
+    }
+    // leaf: `a::b::name`, `a::b::name as alias`, `a::*`, `self as x`
+    let (path_part, alias) = match tree.split_once(" as ") {
+        Some((p, a)) => (
+            p.trim(),
+            Some(
+                a.trim()
+                    .chars()
+                    .take_while(|c| is_ident(*c))
+                    .collect::<String>(),
+            ),
+        ),
+        None => (tree, None),
+    };
+    let mut path: Vec<String> = prefix.to_vec();
+    let segments: Vec<&str> = path_part
+        .split("::")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.last() == Some(&"*") {
+        path.extend(segments[..segments.len() - 1].iter().map(|s| s.to_string()));
+        if let Some(cap) = cap_for_path(&path) {
+            for leaf in glob_leaves(&path) {
+                out.bare.push((leaf.to_string(), cap.to_string()));
             }
         }
+        return;
+    }
+    if segments.last() == Some(&"self") {
+        path.extend(segments[..segments.len() - 1].iter().map(|s| s.to_string()));
+        if let Some(cap) = cap_for_path(&path) {
+            let name = alias
+                .filter(|a| !a.is_empty())
+                .or_else(|| path.last().cloned());
+            if let Some(name) = name {
+                out.qualified.push((name, cap.to_string()));
+            }
+        }
+        return;
+    }
+    path.extend(segments.iter().map(|s| s.to_string()));
+    let Some(cap) = cap_for_path(&path) else {
+        return;
+    };
+    let name = alias
+        .filter(|a| !a.is_empty())
+        .or_else(|| path.last().cloned());
+    let Some(name) = name else { return };
+    // A two-segment path (`std::fs`) imports the module itself;
+    // anything deeper imports a leaf item.
+    let is_module = path.len() == 2
+        || matches!(
+            path.iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["std", "os", "unix", "net"]
+        );
+    if is_module {
+        out.qualified.push((name, cap.to_string()));
+    } else {
+        out.bare.push((name, cap.to_string()));
+    }
+}
+
+/// All `use` aliases in a file (file-scoped: see module docs).
+fn extract_aliases(stripped: &str) -> Aliases {
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut out = Aliases::default();
+    let mut i = 0usize;
+    while i + 3 < chars.len() {
+        let is_use = chars[i] == 'u'
+            && chars[i + 1] == 's'
+            && chars[i + 2] == 'e'
+            && (i == 0 || !is_ident(chars[i - 1]))
+            && !is_ident(chars[i + 3]);
+        if !is_use {
+            i += 1;
+            continue;
+        }
+        // statement until ';' (use trees contain no ';')
+        let mut j = i + 3;
+        while j < chars.len() && chars[j] != ';' && j < i + 2000 {
+            j += 1;
+        }
+        if j < chars.len() && chars[j] == ';' {
+            let tree: String = chars[i + 3..j].iter().collect();
+            parse_use_tree(&tree, &[], &mut out);
+            i = j + 1;
+        } else {
+            i += 3;
+        }
+    }
+    out
+}
+
+/// Extract `macro_rules! name { ... }` definitions as
+/// pseudo-functions named `name!`, so caps used in a macro body
+/// propagate to invocation sites.
+fn extract_macros(file: &Path, stripped: &str) -> Vec<FnInfo> {
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 11 < chars.len() {
+        let word: String = chars[i..i + 11].iter().collect();
+        if word != "macro_rules" || (i > 0 && is_ident(chars[i - 1])) || is_ident(chars[i + 11]) {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 11;
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        if j >= chars.len() || chars[j] != '!' {
+            i += 11;
+            continue;
+        }
+        j += 1;
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        let name_start = j;
+        while j < chars.len() && is_ident(chars[j]) {
+            j += 1;
+        }
+        if j == name_start {
+            i += 11;
+            continue;
+        }
+        let name: String = chars[name_start..j].iter().collect();
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        if j >= chars.len() || !matches!(chars[j], '{' | '(' | '[') {
+            i = j;
+            continue;
+        }
+        let close = match chars[j] {
+            '{' => '}',
+            '(' => ')',
+            _ => ']',
+        };
+        let Some(end) = match_delim(&chars, j, chars[j], close) else {
+            break;
+        };
+        let line = stripped[..char_byte(stripped, i)].matches('\n').count() + 1;
+        out.push(FnInfo {
+            name: format!("{name}!"),
+            scope: Vec::new(),
+            file: file.to_path_buf(),
+            line,
+            declared: BTreeSet::new(),
+            allowed: BTreeSet::new(),
+            body: chars[j..=end].iter().collect(),
+            body_line: line,
+            is_macro: true,
+        });
+        i = end + 1;
     }
     out
 }
@@ -495,8 +798,28 @@ fn contains_bounded(norm: &str, pat: &str) -> bool {
     false
 }
 
+/// Bare call `name(` not preceded by an identifier char, `.`
+/// (method call), or `:` (qualified path — handled elsewhere).
+fn contains_bare_call(norm: &str, name: &str) -> bool {
+    let pat = format!("{name}(");
+    let mut start = 0;
+    while let Some(pos) = norm[start..].find(&pat) {
+        let abs = start + pos;
+        let before = if abs == 0 {
+            ' '
+        } else {
+            norm[..abs].chars().last().unwrap_or(' ')
+        };
+        if !is_ident(before) && before != '.' && before != ':' {
+            return true;
+        }
+        start = abs + pat.len();
+    }
+    false
+}
+
 /// Direct forbidden use: cap -> (pattern, line offset within body)
-fn direct_use(f: &FnInfo, aliases: &[(String, String)]) -> BTreeMap<String, (String, usize)> {
+fn direct_use(f: &FnInfo, aliases: &Aliases) -> BTreeMap<String, (String, usize)> {
     let mut found = BTreeMap::new();
     for (off, line) in f.body.lines().enumerate() {
         let norm = normalize(line);
@@ -511,9 +834,20 @@ fn direct_use(f: &FnInfo, aliases: &[(String, String)]) -> BTreeMap<String, (Str
                 }
             }
             if !found.contains_key(cap) {
-                for (alias, acap) in aliases {
+                for (alias, acap) in &aliases.qualified {
                     if acap == cap && contains_bounded(&norm, &format!("{alias}::")) {
                         found.insert(cap.to_string(), (format!("{alias}:: (alias)"), off));
+                        break;
+                    }
+                }
+            }
+            if !found.contains_key(cap) {
+                for (alias, acap) in &aliases.bare {
+                    if acap == cap
+                        && (contains_bounded(&norm, &format!("{alias}::"))
+                            || contains_bare_call(&norm, alias))
+                    {
+                        found.insert(cap.to_string(), (format!("{alias} (import)"), off));
                         break;
                     }
                 }
@@ -596,16 +930,23 @@ fn call_sites(f: &FnInfo) -> Vec<CallSite> {
             j = k;
             break;
         }
-        // called? '(' or turbofish '::<'
+        // called? '(' or turbofish '::<'; macro invocation
+        // `name!` / `a::name!` resolves to the macro pseudo-fn.
+        let macro_inv =
+            j + 1 < chars.len() && chars[j] == '!' && matches!(chars[j + 1], '(' | '[' | '{');
         let called = j < chars.len()
             && (chars[j] == '('
+                || macro_inv
                 || (j + 2 < chars.len()
                     && chars[j] == ':'
                     && chars[j + 1] == ':'
                     && chars[j + 2] == '<'));
         if called {
             let method = i > 0 && chars[i - 1] == '.';
-            let name = segments.pop().unwrap();
+            let mut name = segments.pop().unwrap();
+            if macro_inv {
+                name.push('!');
+            }
             out.push(CallSite {
                 qualifier: segments,
                 name,
@@ -758,14 +1099,37 @@ fn collect_rs(path: &Path, out: &mut Vec<PathBuf>) {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let strict_mint = args.iter().any(|a| a == "--strict-mint");
+    let seatbelt = args.iter().any(|a| a == "--seatbelt");
+    let strict_mint = seatbelt || args.iter().any(|a| a == "--strict-mint");
+    let require_forbid = seatbelt || args.iter().any(|a| a == "--require-forbid-unsafe");
+    let json = args.iter().any(|a| a == "--json");
+    const FLAGS: [&str; 4] = [
+        "--strict-mint",
+        "--seatbelt",
+        "--require-forbid-unsafe",
+        "--json",
+    ];
+    if let Some(bad) = args
+        .iter()
+        .find(|a| a.starts_with("--") && !FLAGS.contains(&a.as_str()))
+    {
+        eprintln!("typedcaps-check: unknown flag {bad}");
+        eprintln!(
+            "usage: typedcaps-check [--seatbelt] [--strict-mint] \
+             [--require-forbid-unsafe] [--json] <file-or-dir>..."
+        );
+        return ExitCode::from(2);
+    }
     let paths: Vec<PathBuf> = args
         .iter()
         .filter(|a| !a.starts_with("--"))
         .map(PathBuf::from)
         .collect();
     if paths.is_empty() {
-        eprintln!("usage: typedcaps-check [--strict-mint] <file-or-dir>...");
+        eprintln!(
+            "usage: typedcaps-check [--seatbelt] [--strict-mint] \
+             [--require-forbid-unsafe] [--json] <file-or-dir>..."
+        );
         return ExitCode::from(2);
     }
     let mut files = Vec::new();
@@ -778,22 +1142,30 @@ fn main() -> ExitCode {
     }
 
     let mut all_fns: Vec<FnInfo> = Vec::new();
-    let mut aliases_by_file: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
+    let mut aliases_by_file: HashMap<PathBuf, Aliases> = HashMap::new();
+    let mut any_forbid_unsafe = false;
     let mut diags: Vec<Diag> = Vec::new();
     for file in &files {
         let Ok(src) = std::fs::read_to_string(file) else {
             eprintln!("typedcaps-check: cannot read {}", file.display());
             return ExitCode::from(2);
         };
+        if src.contains("#![forbid(unsafe_code)]") {
+            any_forbid_unsafe = true;
+        }
         // mint sites (original lines, comments intact)
-        for (idx, line) in src.lines().enumerate() {
+        let src_lines: Vec<&str> = src.lines().collect();
+        for (idx, line) in src_lines.iter().enumerate() {
             let mint = (line.contains("provide!(") && !line.contains("$crate::provide!"))
-                || line.contains("Confirm::grant");
-            if mint && !line.contains("typedcaps: allow-mint") {
+                || line.contains("Confirm::grant")
+                || line.contains("Root::ambient");
+            let allowed = line.contains("typedcaps: allow-mint")
+                || (idx > 0 && src_lines[idx - 1].contains("typedcaps: allow-mint"));
+            if mint && !allowed {
                 diags.push(Diag {
                     file: file.clone(),
                     line: idx + 1,
-                    msg: "capability mint site (provide!/Confirm::grant) — \
+                    msg: "capability mint site (provide!/Confirm::grant/Root::ambient) — \
                           mark `// typedcaps: allow-mint` if this is approval code"
                         .to_string(),
                     error: strict_mint,
@@ -803,6 +1175,7 @@ fn main() -> ExitCode {
         let stripped = strip(&src);
         aliases_by_file.insert(file.clone(), extract_aliases(&stripped));
         all_fns.extend(extract_fns(file, &src, &stripped));
+        all_fns.extend(extract_macros(file, &stripped));
     }
 
     // required caps per function index: declared ∪ direct ∪
@@ -814,7 +1187,7 @@ fn main() -> ExitCode {
         entry.extend(
             direct_use(
                 f,
-                aliases_by_file.get(&f.file).map(|v| &v[..]).unwrap_or(&[]),
+                aliases_by_file.get(&f.file).unwrap_or(&Aliases::default()),
             )
             .into_keys(),
         );
@@ -839,9 +1212,12 @@ fn main() -> ExitCode {
     }
 
     for (idx, f) in all_fns.iter().enumerate() {
+        if f.is_macro {
+            continue; // propagates to callers; not itself diagnosed
+        }
         let direct = direct_use(
             f,
-            aliases_by_file.get(&f.file).map(|v| &v[..]).unwrap_or(&[]),
+            aliases_by_file.get(&f.file).unwrap_or(&Aliases::default()),
         );
         let req = required[idx].clone();
         for cap in &req {
@@ -890,22 +1266,67 @@ fn main() -> ExitCode {
         }
     }
 
-    diags.sort_by_key(|a| (a.file.clone(), a.line));
-    let mut errors = 0;
-    for d in &diags {
-        let level = if d.error { "error" } else { "warning" };
-        if d.error {
-            errors += 1;
-        }
-        println!("{}:{}: {level}: {}", d.file.display(), d.line, d.msg);
+    if require_forbid && !any_forbid_unsafe {
+        diags.push(Diag {
+            file: files[0].clone(),
+            line: 1,
+            msg: "no scanned crate root carries `#![forbid(unsafe_code)]` — \
+                  strict minting (Root::ambient) is not confined without it"
+                .to_string(),
+            error: true,
+        });
     }
-    println!(
-        "typedcaps-check: {} files, {} functions, {} errors, {} warnings",
-        files.len(),
-        all_fns.len(),
-        errors,
-        diags.len() - errors
-    );
+
+    diags.sort_by_key(|a| (a.file.clone(), a.line));
+    let errors = diags.iter().filter(|d| d.error).count();
+    let real_fns = all_fns.iter().filter(|f| !f.is_macro).count();
+    if json {
+        fn esc(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            for c in s.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out
+        }
+        let items: Vec<String> = diags
+            .iter()
+            .map(|d| {
+                format!(
+                    "{{\"file\":\"{}\",\"line\":{},\"level\":\"{}\",\"message\":\"{}\"}}",
+                    esc(&d.file.display().to_string()),
+                    d.line,
+                    if d.error { "error" } else { "warning" },
+                    esc(&d.msg)
+                )
+            })
+            .collect();
+        println!(
+            "{{\"diagnostics\":[{}],\"files\":{},\"functions\":{},\"errors\":{},\"warnings\":{}}}",
+            items.join(","),
+            files.len(),
+            real_fns,
+            errors,
+            diags.len() - errors
+        );
+    } else {
+        for d in &diags {
+            let level = if d.error { "error" } else { "warning" };
+            println!("{}:{}: {level}: {}", d.file.display(), d.line, d.msg);
+        }
+        println!(
+            "typedcaps-check: {} files, {} functions, {} errors, {} warnings",
+            files.len(),
+            real_fns,
+            errors,
+            diags.len() - errors
+        );
+    }
     if errors > 0 {
         ExitCode::from(1)
     } else {

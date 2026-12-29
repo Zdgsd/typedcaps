@@ -53,6 +53,46 @@ let label = provide!(fs: Fs => read_label("config.toml", fs));
 Missing token = compile error. Wrong token = compile error.
 (`compile_fail/` + `./check_compile_fail.sh` prove both.)
 
+### 1b. Strict typestate mode (`typedcaps::strict`, opt-in)
+
+For code that wants the type system to carry the whole
+discipline: unforgeable scoped tokens (private fields, not
+`Clone`/`Copy`), minting only via `unsafe { Root::ambient() }`
+(so `#![forbid(unsafe_code)]` consumer crates cannot mint), a
+typestate builder whose `provide` hands the closure a `Caps`
+type recording exactly what was granted, branded lifetimes so
+caps cannot escape the scope or mix across roots, runtime
+scope (Fs root confinement incl. symlink escapes, Env/Net/Exec
+allowlists), attenuation (`subscope`/`subset`/`read_only`),
+and revocation. Requirements are bounds, so undeclared use is
+E0277 transitively through ordinary signatures — with a custom
+diagnostic naming the fix:
+
+```rust
+use typedcaps::strict::{Fs, Needs, Root};
+fn load<'b, C: Needs<Fs<'b>>>(ctx: &C) -> std::io::Result<String> {
+    ctx.cap().read_to_string("config.txt")
+}
+let root = unsafe { Root::ambient() }; // audited entry point only
+let text = root.builder().grant_fs(dir).provide(|ctx| load(&ctx));
+// grant only Clock instead and `load(&ctx)` fails:
+//   error[E0277]: capability not granted: `Caps<...>` does not
+//   provide `typedcaps::strict::Fs<'_>`
+```
+
+`strict_needs! { fn load(path: &str) needs (fs: Fs), Clock as ctx -> String { ... } }`
+is optional `macro_rules!` sugar generating those bounds
+(zero dependencies; an attribute proc-macro would only be
+sugar too — enforcement is the bounds). Async `Needs` fns are
+driven inside `provide` (`strict::block_on` or your runtime);
+returning a future that captures the caps does not compile.
+Proof: `compile_fail/strict_*` (undeclared Fs, forge, escape,
+safe-mint, mix-roots) + `tests/strict.rs` +
+`examples/strict_caps.rs`. This is compile-time discipline for
+cooperative code, seatbelt-closed — **not a sandbox**:
+ambient safe `std` bypasses any token, which is what the
+seatbelt below is for.
+
 ### 2. Checker: `typedcaps-check`
 
 Macros enforce the call boundary; the checker enforces bodies and
@@ -66,10 +106,25 @@ cargo run --bin typedcaps-check -- src/
 
 Catches undeclared `std::fs` / `TcpStream` / `Command::new` /
 `env::var` / `SystemTime::now` etc., propagates required caps through
-the call graph to a fixpoint, and warns on `provide!`/`Confirm::grant`
-mint sites (`--strict-mint` makes them errors; mark approval code
-`// typedcaps: allow-mint`). Escape hatch: `// typedcaps: allow Fs`
-above a function — greppable, deliberate.
+the call graph to a fixpoint, and warns on `provide!`/`Confirm::grant`/
+`Root::ambient` mint sites (`--strict-mint` makes them errors; mark
+approval code `// typedcaps: allow-mint`). Escape hatch:
+`// typedcaps: allow Fs` above a function — greppable, deliberate.
+Alias resolution covers `use` trees (renames, grouped/plain leaf
+imports, globs), same-file `macro_rules!` bodies propagate to
+invocation sites, and compile-time reads (`include_str!`, `env!`)
+count as capability use. `--seatbelt` adds strict minting plus a
+`#![forbid(unsafe_code)]` crate-root requirement; `--json` emits
+machine-readable diagnostics.
+
+**Seatbelt pack:** `seatbelt/clippy.toml` (clippy
+disallowed-methods/types/macros for ambient `std` entry points —
+HIR path resolution catches aliases lexical scanning cannot) +
+`scripts/seatbelt.sh` running both layers as a CI gate
+(`--self-test` proves both bite). Limits, honestly: neither layer
+sees inside dependencies, proc-macros, `build.rs`, or FFI, and
+the denylists must chase std growth. Seatbelt for cooperative
+code, never a sandbox — see [seatbelt/README.md](seatbelt/README.md).
 
 ### 3. Refinement types
 
@@ -161,7 +216,7 @@ and report via the Benchmark results issue template.
 
 | Option | Pros | Cons |
 |---|---|---|
-| **Chosen: macro_rules + pure-std lexical checker** | Zero deps (Crabby audited-deps rule: nothing to audit/pin), offline, fast, simple | Lexical: blind to macro-expanded forbidden paths, trait dispatch, FFI, aliasing (`use std::fs as f`) |
+| **Chosen: macro_rules + pure-std lexical checker + clippy pack** | Zero deps (Crabby audited-deps rule: nothing to audit/pin), offline, fast, simple; clippy adds HIR path resolution | Lexical layer blind to proc-macro expansions, trait dispatch, FFI, re-export chains; clippy layer blind inside dependencies; denylist rot |
 | syn/quote/proc-macro2 attribute | Real AST, better spans, body rewriting | 3 deps to justify/pin/audit, proc-macro compile cost, still blind to cross-crate/trait dispatch without rustc internals |
 | rustc driver / lint pass | True name resolution | Nightly-only, brittle, months of maintenance |
 
@@ -171,11 +226,16 @@ that is a rustc-driver project, not a macro project.
 
 ## Honest limits
 
-- Tokens are `Copy` and escapable once granted (except `Confirm`);
-  no linearity/revocation/attenuation (no read-only `Fs`, scoped paths).
+- Crate-root tokens are `Copy` and escapable once granted (except
+  `Confirm`); strict mode (`typedcaps::strict`) is the opt-in
+  answer: unforgeable, branded, scoped, attenuable, revocable.
 - `provide!` is available to any code: this structures authority, it
   does not sandbox. Mint-site warnings + `--strict-mint` keep grants
-  visible and greppable.
+  visible and greppable. Strict mode confines minting to `unsafe`,
+  but ambient safe `std` still bypasses tokens — the seatbelt
+  (checker + clippy pack + `forbid(unsafe_code)` + dep/build
+  audit) is load-bearing, and adversarial code needs an
+  OS/WASM/process boundary. Never a sandbox.
 - Refinements check at construction; arithmetic on `.get()` escapes.
 - Property tests sample; verify blocks check finite models. Neither
   is a theorem prover.
@@ -185,8 +245,9 @@ that is a rustc-driver project, not a macro project.
 ## Run
 
 ```sh
-cargo test --offline                 # 19 lib + 8 checker + doctests
-./check_compile_fail.sh              # 3 compile-fail proofs
+cargo test --offline                 # lib + checker + strict + doctests
+./check_compile_fail.sh              # 8 compile-fail proofs (incl. strict)
+./scripts/seatbelt.sh --self-test    # checker + clippy pack both bite
 cargo run --offline --example agent_api
 cargo run --release --offline --example bench          # standard benchmark suite
 cargo run --release --example bench -- --quick         # smoke run

@@ -1,0 +1,9 @@
+[package]
+name = "compile-fail-strict_mix_roots"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+typedcaps = { path = "../.." }
+
+[workspace]
