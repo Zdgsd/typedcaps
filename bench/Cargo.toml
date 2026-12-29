@@ -1,0 +1,10 @@
+[package]
+name = "typedcaps-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Benchmark comparisons for typedcaps against other crates. Not published; keeps comparison dependencies out of the typedcaps crate manifest."
+
+[dependencies]
+typedcaps = { path = ".." }
+fancy-regex = "0.22.0"

@@ -199,7 +199,7 @@ positions instead of byte-by-byte length backtracking
 required-literal existence pre-check, and fail-skip past a
 leading greedy run. Zero runtime dependencies; fancy-regex
 0.22.0 is a dev-dependency for the bench example only
-(`examples/bench_fancy.rs`).
+(`bench/src/bin/bench_fancy.rs`).
 
 10MB log (120,981 lines), count, 7 interleaved rounds,
 identical counts asserted, min ms. Quiet-machine rerun was
@@ -389,7 +389,7 @@ quadratic in the worst case, as in backtracking engines.
 
 Same 10MB log, count, 7 interleaved rounds, identical match
 spans (not just counts) asserted against fancy-regex 0.22,
-min ms (`cargo run --release --example bench_lookahead`).
+min ms (`cargo run --release -p typedcaps-bench --bin bench_lookahead`).
 Two runs agreed; load ~0.5-1.7 during the cleaner runs:
 
 | pattern | count | round 13 | fancy-regex 0.22 | verdict |
@@ -439,7 +439,7 @@ still rejects lookaround.
 Same 10MB log, count, 7 interleaved rounds, identical match
 spans (not just counts) asserted against fancy-regex 0.22
 where it completes, min ms
-(`cargo run --release --example bench_lookbehind`).
+(`cargo run --release -p typedcaps-bench --bin bench_lookbehind`).
 Load ~2 during the recorded run:
 
 | pattern | count | round 14 | fancy-regex 0.22 | verdict |
@@ -503,7 +503,7 @@ w2=worker-<id>`, since backreference shapes need duplicated
 text), count, 7 interleaved rounds, identical match spans
 (not just counts) asserted against fancy-regex 0.22 where
 it completes, min ms
-(`cargo run --release --example bench_backref`). VM
+(`cargo run --release -p typedcaps-bench --bin bench_backref`). VM
 contended during the recorded run (medians well above
 mins on several rows); ratios are min/min:
 

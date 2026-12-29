@@ -1,12 +1,12 @@
 //! Backreference shapes (bounded subset): fast::Regex vs
-//! fancy-regex (dev-dependency only; the library itself stays
+//! fancy-regex (bench-crate only; the library itself stays
 //! zero-dependency). Same 10MB synthetic log as bench_fancy,
 //! extended with repeated fields at line end (`repeat=<level>
 //! <user> <status> user2=<user> w2=worker-<id>`) since
 //! backreference shapes need duplicated text to match.
 //! Identical match spans asserted for every pattern, count
 //! timed over 7 interleaved rounds.
-//! Run: cargo run --release --example bench_backref
+//! Run: cargo run --release -p typedcaps-bench --bin bench_backref
 use std::hint::black_box;
 use std::time::Instant;
 use typedcaps::fast::Regex;

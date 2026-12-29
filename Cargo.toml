@@ -11,6 +11,7 @@ documentation = "https://docs.rs/typedcaps"
 readme = "README.md"
 keywords = ["capabilities", "effects", "refinement-types", "property-testing", "model-checking"]
 categories = ["development-tools::testing", "rust-patterns"]
+exclude = ["bench/**"]
 
 [dependencies]
 
@@ -23,5 +24,8 @@ strip = true
 lto = true
 codegen-units = 1
 
-[dev-dependencies]
-fancy-regex = "0.22.0"
+# Benchmark comparisons against other crates live in the
+# unpublished bench/ workspace member, so this crate's
+# manifest (and docs.rs listing) stays zero-dependency.
+[workspace]
+members = ["bench"]

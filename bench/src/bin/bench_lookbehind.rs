@@ -2,7 +2,7 @@
 //! only; the library itself stays zero-dependency). Same 10MB
 //! synthetic log as bench_fancy; identical match spans asserted
 //! for every pattern, count timed over 7 interleaved rounds.
-//! Run: cargo run --release --example bench_lookbehind
+//! Run: cargo run --release -p typedcaps-bench --bin bench_lookbehind
 use std::hint::black_box;
 use std::time::Instant;
 use typedcaps::fast::Regex;
