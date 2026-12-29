@@ -611,3 +611,81 @@ both remain documented non-goals of the byte-oriented engine
 (capture spans are recorded internally by the backtracker, so
 extraction is an API-design task; Unicode classes would need
 a UTF-8 decoding layer the plan/DFA engines do not have).
+
+## Round 17: phone re-race, pair-mask alternation, prefix tails
+
+Round 16 shipped to the site demo and was re-raced on a phone
+browser (simd128 build, the site's generated 10MB log, count,
+identical counts vs JS RegExp). Single run per pattern, as
+the demo then measured:
+
+| pattern | count | WASM | JS | verdict |
+|---|---|---|---|---|
+| `ERROR\|WARN\|FATAL` | 36483 | 7.6 | **3.4** | LOSS |
+| `worker-\d+` | 109450 | 13.4 | **12.0** | LOSS |
+| `status=\d+` | 109450 | **8.7** | 15.0 | WIN |
+| `INFO(?! user=alice)` | 36484 | 7.5 | **3.8** | LOSS |
+| `(?<=status=)\d+` | 109450 | **18.3** | 30.1 | WIN |
+| `(\w+) \1` | 109450 | **74.9** | 102.9 | WIN |
+
+Methodology correction from the same session:
+`ERROR|WARN|FATAL` on the first run after a page reload was
+WASM 7.6 vs JS 25.3ms; the next runs were WASM 7.6 vs JS
+3.4ms. The JS first run carries RegExp compile + JIT warmup,
+the WASM time is stable. The site race now reports
+steady-state (warmup runs for both engines, median of
+alternating timed runs) as the headline and shows the first
+run separately, labelled; the first-run JS number is not a
+headline anywhere.
+
+Three changes target the losses:
+
+- **Pair-mask alternation scan** (16-byte SIMD and SWAR):
+  three or more literal alternatives use a two-byte mask —
+  OR over alternatives of `eq(chunk, p[0]) & eq(chunk+1,
+  p[1])`, one bitmask extract per block — instead of a
+  first-byte eq-OR. The first-byte mask admitted every stray
+  first byte as a candidate (the `F` of every `INFO` line
+  was a false `FATAL` candidate, ~55k of them on this log)
+  and paid an eq+bitmask chain per alternative per block.
+  Verify is dispatched on the candidate's first byte.
+  Two-alternative scans (`ERROR|WARN`) keep the first-byte
+  mask, now combined in-vector before one extract.
+- **Prefix-tail descriptor**: plan shapes `[Lit][Run]`,
+  `[Lit][Look exact-lit]`, and `[Lit]` alone are precomputed
+  at compile time, so a prefix-scan candidate
+  (`worker-\d+`, `INFO(?! user=alice)`) runs its tail check
+  directly instead of walking the plan and re-verifying the
+  literal/prefix relationship per candidate.
+- Clippy: `manual_div_ceil` (2 sites) and a `never_loop`
+  error in the backtracker fixed; no behaviour change.
+
+WASM in Node/V8 (simd128), the site's generated 10MB log,
+count, identical counts asserted against JS RegExp, min ms
+over 15 interleaved rounds, best of two sessions, shared VM
+heavily contended:
+
+| pattern | count | before | after | JS | verdict |
+|---|---|---|---|---|---|
+| `ERROR\|WARN\|FATAL` | 36483 | 5.19 | **2.84** | 4.35 | WIN, was LOSS |
+| `worker-\d+` | 109450 | 5.78 | **3.89** | 7.01 | WIN, wider |
+| `status=\d+` | 109450 | 6.18 | **4.28** | 6.97 | WIN, wider |
+| `INFO(?! user=alice)` | 36484 | 4.48 | **2.79** | 3.50 | WIN, was LOSS |
+| `(?<=status=)\d+` | 109450 | 8.56 | **8.14** | 32.32 | WIN, held |
+| `(\w+) \1` | 109450 | **41.34** | 42.03 | 126.12 | WIN, held (tie) |
+| `ERROR\|WARN` | 36483 | 2.97 | **2.60** | 3.39 | WIN, wider |
+| `worker` | 109450 | **1.97** | 2.08 | 2.16 | WIN, held (tie) |
+
+`worker-\d+` already won in Node before this round; the
+phone loss was a single-run measurement. The phone numbers
+above are the pre-round build — a steady-state phone
+re-race of the new build is still owed, and Node ratios do
+not transfer to phone silicon automatically.
+
+Honest gaps: the scalar WASM build (no simd128) still loses
+to JS on this log (`ERROR|WARN|FATAL` 10.45 vs 4.94,
+`INFO(?! user=alice)` 5.01 vs 3.66, `worker` 4.87 vs 2.20,
+min ms, same session conditions); dense-candidate
+backreference shapes still trail the JS JIT (round 16);
+NEON still has no on-hardware numbers — the phone race is
+WASM simd128 in a browser, not native NEON.

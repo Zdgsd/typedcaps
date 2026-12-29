@@ -156,6 +156,19 @@ pub(crate) fn and(a: V, b: V) -> V {
     }
 }
 
+#[inline(always)]
+pub(crate) fn or(a: V, b: V) -> V {
+    #[cfg(target_arch = "wasm32")]
+    {
+        core::arch::wasm32::v128_or(a, b)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON enabled at compile time (module cfg).
+        unsafe { core::arch::aarch64::vorrq_u8(a, b) }
+    }
+}
+
 /// Lane mask of `chunk == splat` lanes (0xFF where equal).
 #[inline(always)]
 pub(crate) fn eq_mask(chunk: V, splat: V) -> Mask {

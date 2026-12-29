@@ -2271,6 +2271,8 @@ unsafe fn libc_munmap(addr: *mut core::ffi::c_void, len: usize) {
 
 fn load_file(path: &Path, use_mmap: bool) -> std::io::Result<FileData> {
     use std::io::Read;
+    #[cfg(not(unix))]
+    let _ = use_mmap; // mmap path is unix-only
     let mut file = std::fs::File::open(path)?;
     let md = file.metadata().ok();
     let len = md.as_ref().map(|m| m.len()).unwrap_or(0) as usize;

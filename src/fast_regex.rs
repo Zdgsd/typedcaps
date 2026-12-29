@@ -1507,6 +1507,14 @@ fn small_set_bytes(class: &Class) -> Option<([u8; 3], usize)> {
     }
 }
 
+#[cfg_attr(
+    not(any(
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )),
+    allow(unused_variables)
+)]
 fn find_in_set(
     class: &Class,
     tables: &([u8; 32], [u8; 32]),
@@ -2911,6 +2919,14 @@ pub struct Regex {
     has_assert: bool,
     first_candidate: bool,
     plan: Option<Vec<PlanItem>>,
+    /// Precomputed dense-candidate tail for prefix-scan shapes
+    /// (`worker-\d+`, `INFO(?! user=alice)`): plan is
+    /// `[Lit][Run]`, `[Lit][Look exact-lit]`, or `[Lit]` alone,
+    /// with the Lit extending `prefix`. The prefix scan
+    /// delivers a candidate per line, so the tail check runs
+    /// from this descriptor instead of walking the plan (and
+    /// re-verifying `lit.starts_with(prefix)`) per candidate.
+    prefix_tail: Option<PrefixTail>,
     /// Compiled lookaround sub-regexes, indexed by `Inst::Look`.
     looks: Vec<Regex>,
     /// Present iff the pattern contains a backreference: flat
@@ -2924,6 +2940,59 @@ pub struct Regex {
     /// Seek approximation (backreferences -> `.*`), compiled
     /// when no anchor exists.
     seek: Option<Box<Regex>>,
+}
+
+/// See `Regex::prefix_tail`. `suffix` is the part of the plan
+/// literal past the verified prefix (usually empty); `lit_len`
+/// is the full plan literal length.
+#[derive(Debug, Clone)]
+enum PrefixTail {
+    Empty {
+        suffix: Vec<u8>,
+        lit_len: usize,
+    },
+    Run {
+        suffix: Vec<u8>,
+        lit_len: usize,
+        run: RunSpec,
+    },
+    LookLit {
+        suffix: Vec<u8>,
+        lit_len: usize,
+        inner: Vec<u8>,
+        positive: bool,
+    },
+}
+
+fn derive_prefix_tail(plan: &Option<Vec<PlanItem>>, prefix: &[u8]) -> Option<PrefixTail> {
+    let items = plan.as_deref()?;
+    let (lit, rest) = match items {
+        [PlanItem::Lit(lit), rest @ ..] => (lit, rest),
+        _ => return None,
+    };
+    if lit.len() < prefix.len() || !lit.starts_with(prefix) {
+        return None;
+    }
+    let suffix = lit[prefix.len()..].to_vec();
+    let lit_len = lit.len();
+    match rest {
+        [] => Some(PrefixTail::Empty { suffix, lit_len }),
+        [PlanItem::Run(r)] if r.max != Some(r.min) => Some(PrefixTail::Run {
+            suffix,
+            lit_len,
+            run: r.clone(),
+        }),
+        [PlanItem::Look(sub, positive, LookKind::Ahead)] => match sub.plan.as_deref() {
+            Some([PlanItem::Lit(inner)]) => Some(PrefixTail::LookLit {
+                suffix,
+                lit_len,
+                inner: inner.clone(),
+                positive: *positive,
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 impl Regex {
@@ -3090,6 +3159,8 @@ impl Regex {
             }
             None => false,
         };
+        let plan = if has_backref { None } else { build_plan(&ast) };
+        let prefix_tail = derive_prefix_tail(&plan, &prefix);
         Ok(Regex {
             prog,
             start,
@@ -3105,7 +3176,8 @@ impl Regex {
             dfa_ok,
             has_assert,
             first_candidate,
-            plan: if has_backref { None } else { build_plan(&ast) },
+            plan,
+            prefix_tail,
             looks: compiler.looks,
             bt,
             anchor,
@@ -3864,6 +3936,55 @@ impl Regex {
         vm: &mut Vm<'_>,
         dfa: &mut Option<Dfa<'_>>,
     ) -> Option<usize> {
+        // Dense-candidate tail descriptor first (semantics are
+        // the plan's: greedy run to its end, lazy to its
+        // minimum, exact-literal lookahead by starts_with).
+        if let Some(tail) = &self.prefix_tail {
+            let (suffix, lit_len) = match tail {
+                PrefixTail::Empty { suffix, lit_len }
+                | PrefixTail::Run {
+                    suffix, lit_len, ..
+                }
+                | PrefixTail::LookLit {
+                    suffix, lit_len, ..
+                } => (suffix, *lit_len),
+            };
+            let at = start + self.prefix.len();
+            if !hay[at.min(hay.len())..].starts_with(suffix) {
+                return None;
+            }
+            let pos = start + lit_len;
+            return match tail {
+                PrefixTail::Empty { .. } => Some(pos),
+                PrefixTail::Run { run: r, .. } => {
+                    let cap = r.max.map(|m| m as usize).unwrap_or(usize::MAX);
+                    let run = plan_run_len(
+                        r.digit,
+                        &r.class,
+                        &r.neg_class,
+                        &r.neg_tables,
+                        hay,
+                        pos,
+                        cap,
+                    );
+                    if run < r.min as usize {
+                        None
+                    } else {
+                        Some(pos + if r.greedy { run } else { r.min as usize })
+                    }
+                }
+                PrefixTail::LookLit {
+                    inner, positive, ..
+                } => {
+                    let holds = hay[pos.min(hay.len())..].starts_with(inner);
+                    if holds == *positive {
+                        Some(pos)
+                    } else {
+                        None
+                    }
+                }
+            };
+        }
         if let Some(plan) = &self.plan {
             let mut idx = 0usize;
             while let Some(PlanItem::Assert(a)) = plan.get(idx) {
@@ -4727,17 +4848,14 @@ impl Regex {
             }
             // Backtrack to the most recent choice point.
             resume = None;
-            loop {
-                let Some(choice) = scratch.stack.pop() else {
-                    return None;
-                };
-                scratch.undo(choice.trail_len);
-                pc = choice.pc;
-                pos = choice.pos;
-                if choice.run_resume {
-                    resume = Some((choice.aux1, choice.aux2, choice.aux3, choice.aux4));
-                }
-                break;
+            let Some(choice) = scratch.stack.pop() else {
+                return None;
+            };
+            scratch.undo(choice.trail_len);
+            pc = choice.pc;
+            pos = choice.pos;
+            if choice.run_resume {
+                resume = Some((choice.aux1, choice.aux2, choice.aux3, choice.aux4));
             }
         }
     }
@@ -6397,6 +6515,58 @@ mod tests {
             Some((n - 33, n - 1))
         );
         assert_eq!(Regex::new(r"\d+").unwrap().count(&hay), 2000 * 6 + 4);
+    }
+
+    #[test]
+    fn pair_mask_alt_and_prefix_tail() {
+        // Round-17 dense shapes: three-plus literal alternatives
+        // (two-byte pair mask on 16-byte/SWAR scans; the `F` of
+        // INFO must not become a FATAL candidate) and prefix
+        // tails ([Lit][Run] / [Lit][Look exact-lit] descriptor).
+        // Haystacks exceed the SIMD/SWAR scan thresholds.
+        let mut hay = Vec::new();
+        for i in 0..500 {
+            hay.extend_from_slice(
+                format!(
+                    "INFO user={} worker-{} status={} WARN FATAL ERROR\n",
+                    ["alice", "bob"][i % 2],
+                    i % 64,
+                    200 + i % 4
+                )
+                .as_bytes(),
+            );
+        }
+        assert!(hay.len() > 8192);
+        let count = |pat: &str| Regex::new(pat).unwrap().count(&hay);
+        assert_eq!(count(r"ERROR|WARN|FATAL"), 1500);
+        assert_eq!(count(r"ERROR|ERR|WARN|FATAL"), 1500);
+        assert_eq!(count(r"ERR|ERROR|WARN|FATAL"), 1500);
+        assert_eq!(count(r"ERROR|WARN|FATAL|DEBUG|TRACE"), 1500);
+        assert_eq!(count(r"worker-\d+"), 500);
+        assert_eq!(count(r"worker-\d+?"), 500);
+        // i%64 is one digit for 80 of the 500 lines; {2,3} needs two.
+        assert_eq!(count(r"worker-\d{2,3}"), 420);
+        assert_eq!(count(r"status=\d+"), 500);
+        assert_eq!(count(r"INFO(?! user=alice)"), 250);
+        assert_eq!(count(r"INFO(?= user=bob)"), 250);
+        // Alternation order at a shared start, pair-mask path.
+        assert_eq!(
+            m(r"ERR|ERROR|WARN|FATAL", b"xx ERROR yy WARN zz FATAL"),
+            Some((3, 6))
+        );
+        assert_eq!(
+            m(r"ERROR|ERR|WARN|FATAL", b"xx ERROR yy WARN zz FATAL"),
+            Some((3, 8))
+        );
+        // Tail boundaries: match ending exactly at haystack end,
+        // prefix at end with no tail, lazy/bounded run ends.
+        assert_eq!(m(r"worker-\d+", b"xx worker-123"), Some((3, 13)));
+        assert_eq!(m(r"worker-\d+", b"xx worker-"), None);
+        assert_eq!(m(r"worker-\d+?", b"xx worker-123"), Some((3, 11)));
+        assert_eq!(m(r"worker-\d{2,3}", b"xx worker-1234"), Some((3, 13)));
+        assert_eq!(m(r"INFO(?! user=alice)", b"INFO user=bob"), Some((0, 4)));
+        assert_eq!(m(r"INFO(?! user=alice)", b"INFO user=alice"), None);
+        assert_eq!(m(r"INFO(?= user=bob)", b"INFO user=bob"), Some((0, 4)));
     }
 
     #[test]

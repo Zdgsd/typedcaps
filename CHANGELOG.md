@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `fast::Regex` speed (round 17): two-byte pair-mask
+  alternation scan for 3+ literal alternatives (16-byte SIMD
+  and SWAR; stray first bytes like the `F` in `INFO` no
+  longer become `FATAL` candidates), first-byte-dispatched
+  verify, and a precomputed prefix-tail descriptor for
+  `[Lit][Run]` / `[Lit][Look exact-lit]` plans
+  (`worker-\d+`, `INFO(?! user=alice)`). Phone-browser
+  re-race and Node before/after in COMPETITOR_MATRIX.md
+  round 17, losses included.
+
 ## [0.1.6] - 2026-12-29
 
 ### Added

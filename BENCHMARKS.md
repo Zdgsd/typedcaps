@@ -150,3 +150,29 @@ JS RegExp — `status=\d+` **8.7** vs 15.0ms,
 **74.9** vs 102.9ms; losing `ERROR|WARN|FATAL` 7.6 vs
 **3.4**ms, `worker-\d+` 13.4 vs **12.0**ms,
 `INFO(?! user=alice)` 7.5 vs **3.8**ms.
+
+## Update 2026-12-29 (later): phone re-race, pair-mask alternation, prefix tails
+
+The site demo was re-raced on a phone browser (simd128,
+generated 10MB log, count, identical counts vs JS RegExp,
+single run per pattern): `ERROR|WARN|FATAL` 7.6 vs **3.4**
+LOSS, `worker-\d+` 13.4 vs **12.0** LOSS, `status=\d+`
+**8.7** vs 15.0 WIN, `INFO(?! user=alice)` 7.5 vs **3.8**
+LOSS, `(?<=status=)\d+` **18.3** vs 30.1 WIN, `(\w+) \1`
+**74.9** vs 102.9 WIN. First run after reload the same
+alternation was WASM 7.6 vs JS 25.3ms — JS compile/JIT
+warmup; steady-state JS wins that pattern, WASM is stable.
+The site race now headlines steady-state (warmup + median)
+and labels the first run separately. Fixes: two-byte
+pair-mask alternation scan for 3+ alternatives (16-byte SIMD
++ SWAR), first-byte-dispatched verify, and a precomputed
+prefix-tail descriptor for `[Lit][Run]` / `[Lit][Look]`
+plans. Node/V8 simd128, same log, identical counts asserted,
+min ms over 15 interleaved rounds, contended VM:
+`ERROR|WARN|FATAL` 5.19 → **2.84** (JS 4.35, was LOSS),
+`INFO(?! user=alice)` 4.48 → **2.79** (JS 3.50, was LOSS),
+`worker-\d+` 5.78 → **3.89** (JS 7.01), `status=\d+` 6.18 →
+**4.28** (JS 6.97); lookbehind/backreference wins held.
+Scalar WASM still loses several patterns to JS; steady-state
+phone re-race of the new build still owed. Full tables and
+caveats: COMPETITOR_MATRIX.md round 17.

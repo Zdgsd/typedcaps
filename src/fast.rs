@@ -1318,39 +1318,95 @@ fn find_multi_literal_spans_16(
     // Teddy's swizzle chains at 16-byte width, and candidates
     // are rare enough that verify cost does not dominate.
     // Common-letter first bytes keep Teddy.
+    //
+    // Three or more alternatives (`ERROR|WARN|FATAL`) switch to
+    // a two-byte pair mask — Teddy's idea with shifted compares
+    // instead of swizzles: OR over alternatives of
+    // `eq(chunk, p[0]) & eq(chunk+1, p[1])`, one bitmask extract
+    // per block. A first-byte mask there admits every stray
+    // first byte in the text (the `F` of every `INFO` line is a
+    // false `FATAL` candidate), and three eq+bitmask chains per
+    // block cost more than the pair mask's extra load.
     let mut firsts: Vec<u8> = Vec::new();
     for p in pats {
         if !firsts.contains(&p[0]) {
             firsts.push(p[0]);
         }
     }
-    let first_splats: Vec<simd16::V> =
-        if firsts.len() <= 4 && firsts.iter().all(|&b| byte_rarity(b) <= 100) {
-            firsts.iter().map(|&b| simd16::splat(b)).collect()
-        } else {
-            Vec::new()
-        };
+    let mut pairs: Vec<(u8, u8)> = Vec::new();
+    if min_len >= 2 {
+        for p in pats {
+            if !pairs.contains(&(p[0], p[1])) {
+                pairs.push((p[0], p[1]));
+            }
+        }
+    }
+    let rare_firsts = firsts.iter().all(|&b| byte_rarity(b) <= 100);
+    let pair_splats: Vec<(simd16::V, simd16::V)> = if rare_firsts && (3..=4).contains(&pairs.len())
+    {
+        pairs
+            .iter()
+            .map(|&(a, b)| (simd16::splat(a), simd16::splat(b)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let first_splats: Vec<simd16::V> = if pair_splats.is_empty() && firsts.len() <= 4 && rare_firsts
+    {
+        firsts.iter().map(|&b| simd16::splat(b)).collect()
+    } else {
+        Vec::new()
+    };
     let mask_at = |at: usize| -> simd16::Mask {
-        if first_splats.is_empty() {
+        if !pair_splats.is_empty() {
+            // SAFETY: caller bounds at+18 <= len (loops below
+            // guarantee it via the Teddy bound), covering the
+            // shifted load at at+1.
+            unsafe {
+                let chunk = simd16::load(data.as_ptr().add(at));
+                let next = simd16::load(data.as_ptr().add(at + 1));
+                let mut acc: Option<simd16::V> = None;
+                for (pa, pb) in &pair_splats {
+                    let m = simd16::and(simd16::eq_vec(chunk, *pa), simd16::eq_vec(next, *pb));
+                    acc = Some(match acc {
+                        None => m,
+                        Some(a) => simd16::or(a, m),
+                    });
+                }
+                simd16::mask_of(acc.unwrap())
+            }
+        } else if first_splats.is_empty() {
             teddy.mask_at(&tables, data.as_ptr(), at)
         } else {
             // SAFETY: caller bounds at+16 <= len (loops below
             // guarantee at+18 via the Teddy bound).
             let chunk = unsafe { simd16::load(data.as_ptr().add(at)) };
-            let mut m = simd16::Mask::EMPTY;
+            let mut acc: Option<simd16::V> = None;
             for sp in &first_splats {
-                m = m | simd16::eq_mask(chunk, *sp);
+                let m = simd16::eq_vec(chunk, *sp);
+                acc = Some(match acc {
+                    None => m,
+                    Some(a) => simd16::or(a, m),
+                });
             }
-            m
+            simd16::mask_of(acc.unwrap())
         }
     };
     let last = data.len() - min_len;
     let mut pos = 0usize;
     let mut i = 0usize;
-    // Returns false when the callback asks to stop.
+    // Returns false when the callback asks to stop. Verify is
+    // dispatched on the candidate's first byte: alternatives
+    // starting with a different byte cannot match, so their
+    // masked-u64 compare is skipped (alternation order among
+    // same-first-byte alternatives is preserved).
     let mut handle = |cand: usize, pos: &mut usize| -> bool {
+        let first = data[cand];
         for (p, v) in pats.iter().zip(&verifies) {
-            if v.check(data, cand) && (!word || word_ok_at(data, cand, cand + p.len())) {
+            if p[0] == first
+                && v.check(data, cand)
+                && (!word || word_ok_at(data, cand, cand + p.len()))
+            {
                 *pos = cand + p.len();
                 return f(cand, cand + p.len());
             }
@@ -1631,9 +1687,14 @@ fn find_multi_literal_spans_swar(
     }
     let last = data.len() - min_len;
     let mut pos = 0usize;
+    // First-byte dispatched verify, as in the 16-byte scan.
     let mut handle = |cand: usize, pos: &mut usize| -> bool {
+        let first = data[cand];
         for (p, v) in pats.iter().zip(&verifies) {
-            if v.check(data, cand) && (!word || word_ok_at(data, cand, cand + p.len())) {
+            if p[0] == first
+                && v.check(data, cand)
+                && (!word || word_ok_at(data, cand, cand + p.len()))
+            {
                 *pos = cand + p.len();
                 return f(cand, cand + p.len());
             }
@@ -1644,12 +1705,31 @@ fn find_multi_literal_spans_swar(
         true
     };
     if firsts.len() <= 8 {
+        // Three or more alternatives: two-byte pair mask (the
+        // SWAR twin of the 16-byte pair mask) so stray first
+        // bytes in the text do not become candidates.
+        let mut pairs: Vec<(u8, u8)> = Vec::new();
+        if min_len >= 2 {
+            for p in pats {
+                if !pairs.contains(&(p[0], p[1])) {
+                    pairs.push((p[0], p[1]));
+                }
+            }
+        }
+        let use_pairs = (3..=4).contains(&pairs.len());
         let mut i = 0usize;
         while i + 8 <= data.len() && i <= last {
             let chunk = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
             let mut mask = 0u64;
-            for &b in &firsts {
-                mask |= swar_eq_mask(chunk, b);
+            if use_pairs && i + 9 <= data.len() {
+                let next = u64::from_le_bytes(data[i + 1..i + 9].try_into().unwrap());
+                for &(a, b) in &pairs {
+                    mask |= swar_eq_mask(chunk, a) & swar_eq_mask(next, b);
+                }
+            } else {
+                for &b in &firsts {
+                    mask |= swar_eq_mask(chunk, b);
+                }
             }
             while mask != 0 {
                 let bit = (mask.trailing_zeros() / 8) as usize;
@@ -2100,7 +2180,7 @@ pub fn count_substring_parallel(haystack: &[u8], pattern: &[u8], threads: usize)
     if threads <= 1 || haystack.len() < 1 << 20 || pattern.is_empty() {
         return count_substring(haystack, pattern);
     }
-    let chunk = (haystack.len() + threads - 1) / threads;
+    let chunk = haystack.len().div_ceil(threads);
     let ranges: Vec<(usize, usize)> = (0..threads)
         .map(|t| {
             let a = (t * chunk).min(haystack.len());
@@ -2234,7 +2314,7 @@ pub fn count_substring_file_parallel(
         if threads <= 1 || len < 4 << 20 || pattern.is_empty() {
             return count_substring_reader(file, pattern, 256 << 10);
         }
-        let chunk = (len + threads - 1) / threads;
+        let chunk = len.div_ceil(threads);
         let ranges: Vec<(usize, usize)> = (0..threads)
             .map(|t| {
                 let a = (t * chunk).min(len);
