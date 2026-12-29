@@ -8,12 +8,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `fast::Regex`: bounded backreference subset — numbered
+  `\1`-`\9`, named groups `(?P<name>...)` / `(?<name>...)`
+  referenced as `\k<name>` or `(?P=name)`. A backreference
+  matches the exact bytes its group most recently captured
+  (case-sensitive); a group that did not participate fails
+  the backreference. The referenced group must be closed
+  before the reference (no forward/self references), and
+  backreferences may not appear inside lookaround nor
+  reference a group defined inside lookaround — those are
+  compile errors, not approximations. Patterns with a
+  backreference run a bounded backtracking matcher (step
+  budget per anchored attempt, recursion-depth cap; exceeding
+  either fails that attempt instead of hanging, which can
+  miss a match an unbounded engine would find) with the
+  usual literal/first-byte prefilters; patterns without one
+  keep the linear-time DFA/Pike/plan engines. No capture
+  extraction API. The `search`/`tgrep` engine is unchanged
+  and still rejects backreferences. Benchmarked against
+  fancy-regex backreference shapes in COMPETITOR_MATRIX.md
+  (round 15).
 - `fast::Regex`: positive/negative lookahead `(?=...)` /
   `(?!...)`, nested and with alternation inside, as a
   zero-width anchored sub-match. Literal/first-byte prefilters
   still apply (a literal inside a positive lookahead is a
   required literal); lookahead patterns run the anchored plan /
-  Pike VM instead of the lazy DFA. No backreferences; the
+  Pike VM instead of the lazy DFA. The
   `search`/`tgrep` engine is unchanged. Benchmarked against
   fancy-regex lookahead shapes in COMPETITOR_MATRIX.md
   (round 13).
@@ -27,7 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   positive lookbehind is a required literal at a negative
   offset (suffix literals at an exact offset), so
   `(?<=status=)\d+` takes candidates from `status=`
-  occurrences. No backreferences; the `search`/`tgrep` engine
+  occurrences. The `search`/`tgrep` engine
   is unchanged and still rejects lookaround. Benchmarked
   against fancy-regex lookbehind shapes in
   COMPETITOR_MATRIX.md (round 14).

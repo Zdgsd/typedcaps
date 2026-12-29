@@ -10,11 +10,19 @@
 //! `(?!...)`, bounded-width lookbehind `(?<=...)` / `(?<!...)`
 //! (the inner pattern must have a finite maximum length, at most
 //! 1024 bytes; unbounded forms like `(?<=a+)` are a compile
-//! error), and escapes of punctuation plus `\n \r \t`. Not
-//! supported: backreferences, unbounded lookbehind, Unicode
-//! classes/properties, flags, named groups, capture extraction
-//! (groups structure the pattern only, including inside
-//! lookaround).
+//! error), escapes of punctuation plus `\n \r \t`, and a
+//! bounded backreference subset: numbered `\1`-`\9`, named
+//! groups `(?P<name>...)` / `(?<name>...)` referenced as
+//! `\k<name>` or `(?P=name)`. A backreference matches the exact
+//! bytes its group most recently captured (case-sensitive); a
+//! group that did not participate fails the backreference. The
+//! referenced group must be closed before the reference (no
+//! forward or self references), and backreferences may not
+//! appear inside lookaround nor reference a group defined
+//! inside lookaround. Not supported: unbounded lookbehind,
+//! Unicode classes/properties, flags, capture extraction
+//! (groups structure the pattern and feed backreferences only;
+//! there is no API to read captured spans).
 //!
 //! Search strategy, fastest first: literal alternations use the
 //! crate's Teddy multi-literal scan; a required literal prefix (or
@@ -27,6 +35,22 @@
 //! leftmost-first semantics exactly, including alternation and
 //! lazy quantifiers. The Pike VM remains the fallback when the
 //! DFA is not applicable (too many byte classes / states).
+//! Patterns containing a backreference cannot run on the
+//! DFA/Pike/plan engines (the match depends on captured bytes),
+//! so they run a backtracking matcher over the AST instead,
+//! with the same literal/first-byte prefilters locating
+//! candidate starts. Backtracking is inherently exponential
+//! on shapes like `(a+)+\\1`, so it is explicitly bounded:
+//! each anchored attempt has a step budget
+//! (`100_000 + 16 * remaining haystack bytes`) and a recursion
+//! depth cap; exceeding either fails that attempt (treated as
+//! no match at that start) rather than hanging. That can miss
+//! a match an unbounded engine would eventually find — the
+//! same trade fancy-regex makes with its backtrack limit,
+//! except this API has no error channel, so the attempt simply
+//! fails. Patterns without backreferences keep the linear-time
+//! guarantee above.
+//!
 //! Lookaround is a zero-width assertion evaluated by an anchored
 //! sub-match (the inner pattern is itself a compiled `Regex`, so
 //! lookaround nests): lookahead at the current position,
@@ -150,6 +174,16 @@ enum Ast {
     },
     Concat(Vec<Ast>),
     Alt(Vec<Ast>),
+    /// Capturing group, 1-based index in opening-paren order.
+    /// Transparent to the NFA/plan engines; only the
+    /// backreference matcher records its span.
+    Capture {
+        idx: usize,
+        node: Box<Ast>,
+    },
+    /// Backreference to group `idx` (1-based): matches the
+    /// exact bytes that group most recently captured.
+    Backref(usize),
     Repeat {
         node: Box<Ast>,
         min: u32,
@@ -181,6 +215,84 @@ enum Assert {
 struct Parser<'a> {
     pat: &'a [u8],
     pos: usize,
+    /// Capturing groups opened so far (next index is +1).
+    groups: usize,
+    /// Named groups: name bytes -> 1-based index.
+    names: Vec<(Vec<u8>, usize)>,
+    /// closed[i] once group i+1's closing paren is parsed;
+    /// a backreference may only target a closed group.
+    closed: Vec<bool>,
+    /// in_look[i] when group i+1 was defined inside lookaround
+    /// (its capture is not visible to backreferences).
+    in_look: Vec<bool>,
+    /// Current lookaround nesting depth.
+    look_depth: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(pat: &'a [u8]) -> Self {
+        Parser {
+            pat,
+            pos: 0,
+            groups: 0,
+            names: Vec::new(),
+            closed: Vec::new(),
+            in_look: Vec::new(),
+            look_depth: 0,
+        }
+    }
+
+    /// Open a capturing group; returns its 1-based index.
+    fn open_group(&mut self) -> Result<usize, RegexError> {
+        if self.groups >= 999 {
+            return Err(self.err("too many capturing groups (max 999)"));
+        }
+        self.groups += 1;
+        self.closed.push(false);
+        self.in_look.push(self.look_depth > 0);
+        Ok(self.groups)
+    }
+
+    /// Validate a backreference target and build the node.
+    fn backref(&self, idx: usize) -> Result<Ast, RegexError> {
+        if self.look_depth > 0 {
+            return Err(self.err("backreference inside lookaround is not supported"));
+        }
+        if idx == 0 || idx > self.groups || !self.closed[idx - 1] {
+            return Err(self.err(
+                "backreference to an undefined or not-yet-closed group (no forward/self references)",
+            ));
+        }
+        if self.in_look[idx - 1] {
+            return Err(
+                self.err("backreference to a group defined inside lookaround is not supported")
+            );
+        }
+        Ok(Ast::Backref(idx))
+    }
+
+    /// Parse a group name up to `>`; `self.pos` is just past
+    /// the `<`. Names: `[A-Za-z_][A-Za-z0-9_]*`.
+    fn parse_group_name(&mut self) -> Result<Vec<u8>, RegexError> {
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b == b'>' {
+                break;
+            }
+            if !(b.is_ascii_alphanumeric() || b == b'_') {
+                return Err(self.err("invalid group name"));
+            }
+            self.pos += 1;
+        }
+        let name = &self.pat[start..self.pos];
+        if name.is_empty()
+            || !(name[0].is_ascii_alphabetic() || name[0] == b'_')
+            || self.bump() != Some(b'>')
+        {
+            return Err(self.err("invalid group name"));
+        }
+        Ok(name.to_vec())
+    }
 }
 
 impl<'a> Parser<'a> {
@@ -338,6 +450,9 @@ impl<'a> Parser<'a> {
             Some(b'(') => {
                 // (positive, behind)
                 let mut look: Option<(bool, bool)> = None;
+                // Capturing group index, when this is `(...)`,
+                // `(?P<name>...)`, or `(?<name>...)`.
+                let mut capture: Option<usize> = None;
                 if self.peek() == Some(b'?') {
                     match self.pat.get(self.pos + 1) {
                         Some(b':') => self.pos += 2,
@@ -349,6 +464,41 @@ impl<'a> Parser<'a> {
                             look = Some((false, false));
                             self.pos += 2;
                         }
+                        Some(b'P') => match self.pat.get(self.pos + 2) {
+                            Some(b'<') => {
+                                self.pos += 3;
+                                let name = self.parse_group_name()?;
+                                if self.names.iter().any(|(n, _)| *n == name) {
+                                    return Err(self.err("duplicate group name"));
+                                }
+                                let idx = self.open_group()?;
+                                self.names.push((name, idx));
+                                capture = Some(idx);
+                            }
+                            Some(b'=') => {
+                                // (?P=name) named backreference.
+                                self.pos += 3;
+                                let start = self.pos;
+                                while self.peek().is_some_and(|b| b != b')') {
+                                    self.pos += 1;
+                                }
+                                let name = self.pat[start..self.pos].to_vec();
+                                if self.bump() != Some(b')') {
+                                    return Err(self.err("unclosed named backreference"));
+                                }
+                                return match self.names.iter().find(|(n, _)| *n == name) {
+                                    Some(&(_, idx)) => self.backref(idx),
+                                    None => {
+                                        Err(self.err("backreference to an undefined group name"))
+                                    }
+                                };
+                            }
+                            _ => {
+                                return Err(self.err(
+                                    "unsupported group syntax (only (?:...), (?=...), (?!...), (?<=...), (?<!...), (?P<name>...), (?<name>...), (?P=name))",
+                                ));
+                            }
+                        },
                         Some(b'<') => match self.pat.get(self.pos + 2) {
                             Some(b'=') => {
                                 look = Some((true, true));
@@ -359,21 +509,43 @@ impl<'a> Parser<'a> {
                                 self.pos += 3;
                             }
                             _ => {
-                                return Err(self.err(
-                                    "unsupported group syntax (only (?:...), (?=...), (?!...), (?<=...), (?<!...))",
-                                ));
+                                // (?<name>...) named capturing group.
+                                self.pos += 2;
+                                let name = self.parse_group_name()?;
+                                if self.names.iter().any(|(n, _)| *n == name) {
+                                    return Err(self.err("duplicate group name"));
+                                }
+                                let idx = self.open_group()?;
+                                self.names.push((name, idx));
+                                capture = Some(idx);
                             }
                         },
                         _ => {
                             return Err(self.err(
-                                "unsupported group syntax (only (?:...), (?=...), (?!...), (?<=...), (?<!...))",
+                                "unsupported group syntax (only (?:...), (?=...), (?!...), (?<=...), (?<!...), (?P<name>...), (?<name>...), (?P=name))",
                             ));
                         }
                     }
+                } else {
+                    capture = Some(self.open_group()?);
                 }
-                let inner = self.parse_alt()?;
+                if look.is_some() {
+                    self.look_depth += 1;
+                }
+                let inner = self.parse_alt();
+                if look.is_some() {
+                    self.look_depth -= 1;
+                }
+                let inner = inner?;
                 if self.bump() != Some(b')') {
                     return Err(self.err("unclosed group"));
+                }
+                if let Some(idx) = capture {
+                    self.closed[idx - 1] = true;
+                    return Ok(Ast::Capture {
+                        idx,
+                        node: Box::new(inner),
+                    });
                 }
                 match look {
                     Some((positive, behind)) => {
@@ -427,6 +599,18 @@ impl<'a> Parser<'a> {
             Some(b'z') => Ok(Ast::Assert(Assert::EndText)),
             Some(b'b') => Ok(Ast::Assert(Assert::WordB)),
             Some(b'B') => Ok(Ast::Assert(Assert::NotWordB)),
+            Some(b @ b'1'..=b'9') => self.backref((b - b'0') as usize),
+            Some(b'k') => {
+                // \k<name> named backreference.
+                if self.bump() != Some(b'<') {
+                    return Err(self.err(r"expected \k<name> for a named backreference"));
+                }
+                let name = self.parse_group_name()?;
+                match self.names.iter().find(|(n, _)| *n == name) {
+                    Some(&(_, idx)) => self.backref(idx),
+                    None => Err(self.err("backreference to an undefined group name")),
+                }
+            }
             Some(b'n') => Ok(Ast::Class(class_single(b'\n'))),
             Some(b'r') => Ok(Ast::Class(class_single(b'\r'))),
             Some(b't') => Ok(Ast::Class(class_single(b'\t'))),
@@ -643,6 +827,15 @@ impl Compiler {
                 }
                 Ok((start.unwrap(), outs))
             }
+            Ast::Capture { node, .. } => self.compile(node),
+            // Placeholder only: patterns with a backreference
+            // run the backtracking matcher, never this program.
+            // An empty class can never consume, so even a stray
+            // path through here cannot produce a false match.
+            Ast::Backref(_) => {
+                let pc = self.emit(Inst::Class([0; 4], usize::MAX));
+                Ok((pc, vec![pc]))
+            }
             Ast::Repeat {
                 node,
                 min,
@@ -782,6 +975,7 @@ fn required_literals(ast: &Ast) -> (Vec<u8>, Vec<u8>) {
                 }
                 true
             }
+            Ast::Capture { node, .. } => literal_run(node, out),
             Ast::Repeat { node, min, max, .. } if *min >= 1 && *max == Some(*min) => {
                 let mut one = Vec::new();
                 if literal_run(node, &mut one) {
@@ -839,6 +1033,7 @@ fn required_literals(ast: &Ast) -> (Vec<u8>, Vec<u8>) {
                 }
                 best
             }
+            Ast::Capture { node, .. } => longest_required(node),
             Ast::Repeat { node, min, .. } if *min >= 1 => longest_required(node),
             Ast::Class(c) => class_is_single(c).map(|b| vec![b]).unwrap_or_default(),
             _ => Vec::new(),
@@ -891,6 +1086,7 @@ fn anchored_at_start(ast: &Ast) -> bool {
     match ast {
         Ast::Assert(Assert::StartText | Assert::StartLine) => true,
         Ast::Concat(items) => items.first().is_some_and(anchored_at_start),
+        Ast::Capture { node, .. } => anchored_at_start(node),
         _ => false,
     }
 }
@@ -900,6 +1096,9 @@ fn ast_len(ast: &Ast) -> (usize, Option<usize>) {
     match ast {
         Ast::Empty | Ast::Assert(_) | Ast::Look { .. } => (0, Some(0)),
         Ast::Class(_) => (1, Some(1)),
+        Ast::Capture { node, .. } => ast_len(node),
+        // Captured length is data-dependent: min 0, unbounded.
+        Ast::Backref(_) => (0, None),
         Ast::Concat(items) => {
             let mut min = 0usize;
             let mut max = Some(0usize);
@@ -968,6 +1167,13 @@ fn first_set(ast: &Ast) -> Option<Class> {
                 }
                 empty
             }
+            Ast::Capture { node, .. } => collect(node, out),
+            Ast::Backref(_) => {
+                // First byte is whatever was captured: unknown,
+                // and the capture may be empty.
+                *out = [!0; 4];
+                true
+            }
             Ast::Repeat { node, min, .. } => {
                 let inner_empty = collect(node, out);
                 *min == 0 || inner_empty
@@ -1001,6 +1207,7 @@ fn suffix_literal(ast: &Ast) -> Vec<u8> {
                 None => false,
             },
             Ast::Concat(items) => items.iter().all(|i| exact(i, out)),
+            Ast::Capture { node, .. } => exact(node, out),
             Ast::Repeat { node, min, max, .. } if *max == Some(*min) => {
                 let mut one = Vec::new();
                 if exact(node, &mut one) {
@@ -1061,6 +1268,7 @@ fn suffix_literal(ast: &Ast) -> Vec<u8> {
             }
             common.unwrap_or_default()
         }
+        Ast::Capture { node, .. } => suffix_literal(node),
         Ast::Repeat { node, min, .. } if *min >= 1 => {
             let mut lit = Vec::new();
             if exact(node, &mut lit) && !lit.is_empty() {
@@ -1102,6 +1310,7 @@ fn required_literal_offset(ast: &Ast) -> (Vec<u8>, isize, Option<isize>) {
                 }
                 true
             }
+            Ast::Capture { node, .. } => exact_literal(node, out),
             Ast::Repeat { node, min, max, .. } if *max == Some(*min) => {
                 let mut one = Vec::new();
                 if exact_literal(node, &mut one) {
@@ -1170,6 +1379,7 @@ fn required_literal_offset(ast: &Ast) -> (Vec<u8>, isize, Option<isize>) {
                     walk(node, min_off, max_off, best);
                 }
             }
+            Ast::Capture { node, .. } => walk(node, min_off, max_off, best),
             Ast::Class(c) => {
                 if let Some(b) = class_is_single(c) {
                     if best.0.is_empty() {
@@ -1546,6 +1756,7 @@ fn plan_exact_literal(ast: &Ast, out: &mut Vec<u8>) -> bool {
             }
             true
         }
+        Ast::Capture { node, .. } => plan_exact_literal(node, out),
         Ast::Repeat { node, min, max, .. } if *max == Some(*min) => {
             let mut one = Vec::new();
             if plan_exact_literal(node, &mut one) {
@@ -1619,6 +1830,8 @@ fn plan_push(ast: &Ast, items: &mut Vec<PlanItem>) -> bool {
             plan_push_run(items, *c, 1, Some(1), true);
             true
         }
+        Ast::Capture { node, .. } => plan_push(node, items),
+        Ast::Backref(_) => false,
         Ast::Concat(sub) => sub.iter().all(|it| plan_push(it, items)),
         Ast::Alt(alts) => {
             // Literal alternation, or single-byte class union
@@ -2471,6 +2684,14 @@ pub struct Regex {
     plan: Option<Vec<PlanItem>>,
     /// Compiled lookaround sub-regexes, indexed by `Inst::Look`.
     looks: Vec<Regex>,
+    /// Present iff the pattern contains a backreference: the
+    /// AST for the bounded backtracking matcher. When set, the
+    /// plan/DFA/alt-literal paths are disabled and anchored
+    /// attempts run the backtracker (prefilters still apply).
+    bt_ast: Option<Ast>,
+    /// Number of capturing groups (max index), for sizing the
+    /// backtracker's capture slots.
+    n_groups: usize,
 }
 
 impl Regex {
@@ -2479,10 +2700,7 @@ impl Regex {
     }
 
     pub fn from_bytes(pattern: &[u8]) -> Result<Regex, RegexError> {
-        let mut parser = Parser {
-            pat: pattern,
-            pos: 0,
-        };
+        let mut parser = Parser::new(pattern);
         let ast = parser.parse_alt()?;
         if parser.pos != pattern.len() {
             return Err(parser.err("unexpected trailing characters (unmatched ')')"));
@@ -2491,6 +2709,26 @@ impl Regex {
     }
 
     fn from_ast(ast: Ast) -> Result<Regex, RegexError> {
+        fn scan(ast: &Ast, has_backref: &mut bool, n_groups: &mut usize) {
+            match ast {
+                Ast::Backref(_) => *has_backref = true,
+                Ast::Capture { idx, node } => {
+                    *n_groups = (*n_groups).max(*idx);
+                    scan(node, has_backref, n_groups);
+                }
+                Ast::Concat(items) | Ast::Alt(items) => {
+                    for it in items {
+                        scan(it, has_backref, n_groups);
+                    }
+                }
+                Ast::Repeat { node, .. } | Ast::Look { node, .. } => {
+                    scan(node, has_backref, n_groups)
+                }
+                Ast::Empty | Ast::Class(_) | Ast::Assert(_) => {}
+            }
+        }
+        let (mut has_backref, mut n_groups) = (false, 0usize);
+        scan(&ast, &mut has_backref, &mut n_groups);
         let (prefix, _) = required_literals(&ast);
         let (required, req_min, req_max) = required_literal_offset(&ast);
         let first = first_set(&ast);
@@ -2530,6 +2768,11 @@ impl Regex {
             }
             _ => Vec::new(),
         };
+        let alt_literals = if has_backref {
+            Vec::new()
+        } else {
+            alt_literals
+        };
         let anchored = anchored_at_start(&ast);
         let mut compiler = Compiler {
             prog: Vec::new(),
@@ -2552,7 +2795,8 @@ impl Regex {
         }
         // Lookaround outcome depends on the haystack around the
         // position, which the DFA transition key cannot capture.
-        let dfa_ok = distinct.len() <= 60 && prog.len() <= 8192 && compiler.looks.is_empty();
+        let dfa_ok =
+            distinct.len() <= 60 && prog.len() <= 8192 && compiler.looks.is_empty() && !has_backref;
         let mut byte_class = [0u8; 256];
         let mut n_classes = 0usize;
         if dfa_ok {
@@ -2604,8 +2848,10 @@ impl Regex {
             dfa_ok,
             has_assert,
             first_candidate,
-            plan: build_plan(&ast),
+            plan: if has_backref { None } else { build_plan(&ast) },
             looks: compiler.looks,
+            bt_ast: if has_backref { Some(ast) } else { None },
+            n_groups,
         })
     }
 
@@ -2638,6 +2884,9 @@ impl Regex {
     /// at 2 in `ab`). Pike simulation without Match truncation,
     /// so lower-priority threads keep going past an early Match.
     fn matches_ending_at(&self, hay: &[u8], start: usize, target: usize) -> bool {
+        if self.bt_ast.is_some() {
+            return self.bt_anchored(hay, start, Some(target)).is_some();
+        }
         if let Some(plan) = &self.plan {
             match plan_match(plan, hay, start) {
                 Ok(None) => return false,
@@ -2669,6 +2918,9 @@ impl Regex {
     fn matches_at(&self, hay: &[u8], pos: usize) -> bool {
         if pos > hay.len() {
             return false;
+        }
+        if self.bt_ast.is_some() {
+            return self.bt_anchored(hay, pos, None).is_some();
         }
         if let Some(plan) = &self.plan {
             if let Ok(done) = plan_match(plan, hay, pos) {
@@ -3009,6 +3261,43 @@ impl Regex {
                 return n;
             }
         }
+        if self.bt_ast.is_some() && !self.anchored {
+            // Backreference count with no literal prefilter path
+            // above: stream first-set candidates in one pass
+            // (or every position when the first set is unknown),
+            // anchored backtracking attempt per candidate.
+            let mut n = 0u64;
+            match (&self.first, &self.first_tables) {
+                (Some(first), Some(tables)) => {
+                    scan_set_candidates(first, tables, haystack, 0, &mut |cand| match self
+                        .bt_anchored(haystack, cand, None)
+                    {
+                        Some(e) => {
+                            n += 1;
+                            if e > cand {
+                                e
+                            } else {
+                                e + 1
+                            }
+                        }
+                        None => cand + 1,
+                    });
+                }
+                _ => {
+                    let mut pos = 0usize;
+                    while pos <= haystack.len() {
+                        match self.bt_anchored(haystack, pos, None) {
+                            Some(e) => {
+                                n += 1;
+                                pos = if e > pos { e } else { e + 1 };
+                            }
+                            None => pos += 1,
+                        }
+                    }
+                }
+            }
+            return n;
+        }
         let mut n = 0u64;
         let mut pos = 0usize;
         while pos <= haystack.len() {
@@ -3245,6 +3534,27 @@ impl Regex {
                 return None;
             }
         }
+        if self.bt_ast.is_some() {
+            // Backreference pattern with no usable literal
+            // prefilter: anchored backtracking attempt at each
+            // first-set candidate (or every position).
+            let mut pos = from;
+            loop {
+                let cand = match (&self.first, &self.first_tables) {
+                    (Some(first), Some(tables)) => find_in_set(first, tables, haystack, pos)?,
+                    _ => {
+                        if pos > haystack.len() {
+                            return None;
+                        }
+                        pos
+                    }
+                };
+                if let Some(e) = self.bt_anchored(haystack, cand, None) {
+                    return Some((cand, e));
+                }
+                pos = cand + 1;
+            }
+        }
         // General scan: lazy DFA when available (linear, one cached
         // transition per byte), Pike VM otherwise.
         if let Some(d) = dfa.as_mut() {
@@ -3278,6 +3588,9 @@ impl Regex {
         vm: &mut Vm<'_>,
         dfa: &mut Option<Dfa<'_>>,
     ) -> Option<usize> {
+        if self.bt_ast.is_some() {
+            return self.bt_anchored(hay, start, None);
+        }
         if let Some(plan) = &self.plan {
             // Step cap (Err) falls through to DFA/Pike.
             if let Ok(done) = plan_match(plan, hay, start) {
@@ -3464,6 +3777,400 @@ impl Regex {
             pos += 1;
         }
         matched
+    }
+}
+
+// ---- Bounded backtracking matcher (backreference patterns) --------
+//
+// Leftmost-first backtracking over the AST in continuation
+// style, so alternation/greedy/lazy priority matches the Pike
+// VM semantics. A capture set on a path that later fails is
+// rolled back as the failure unwinds through its frame.
+//
+// Bounds (documented in the module header): a step budget per
+// anchored attempt and a recursion-depth cap. Exceeding either
+// fails the attempt. Single-class repeats (`\w+`, `.*`) are
+// matched as runs — try each length in priority order — so the
+// common shapes do not recurse per byte.
+
+/// Capture slots: inline for the common <= 8 groups so an
+/// anchored attempt does not allocate.
+struct Caps {
+    buf: [Option<(usize, usize)>; 8],
+    extra: Vec<Option<(usize, usize)>>,
+}
+
+impl Caps {
+    fn new(n: usize) -> Self {
+        Caps {
+            buf: [None; 8],
+            extra: vec![None; n.saturating_sub(8)],
+        }
+    }
+    fn get(&self, idx: usize) -> Option<(usize, usize)> {
+        if idx < 8 {
+            self.buf[idx]
+        } else {
+            self.extra[idx - 8]
+        }
+    }
+    fn set(&mut self, idx: usize, v: Option<(usize, usize)>) {
+        if idx < 8 {
+            self.buf[idx] = v;
+        } else {
+            self.extra[idx - 8] = v;
+        }
+    }
+}
+
+struct Bt<'a> {
+    hay: &'a [u8],
+    caps: Caps,
+    steps: u64,
+    limit: u64,
+    depth: usize,
+    /// When set, only a match ending exactly here succeeds
+    /// (lookbehind-style any-path check); failure keeps
+    /// backtracking to other ends.
+    target: Option<usize>,
+    end: usize,
+    /// Lazily compiled lookaround sub-regexes, keyed by AST
+    /// node address (identity only, never dereferenced; the
+    /// AST outlives the attempt).
+    looks: Vec<(usize, Regex)>,
+}
+
+/// Recursion cap for the backtracker: nested repeats of
+/// multi-byte groups recurse per iteration, so this also caps
+/// iterations of shapes like `(ab)+` per attempt. Single-class
+/// repeats take the run path and are not depth-limited.
+const BT_MAX_DEPTH: usize = 256;
+
+type Cont<'a, 'c> = dyn FnMut(&mut Bt<'a>, usize) -> bool + 'c;
+
+impl<'a> Bt<'a> {
+    fn step(&mut self) -> bool {
+        self.steps += 1;
+        self.steps <= self.limit && self.depth <= BT_MAX_DEPTH
+    }
+
+    /// Match `ast` at `pos`, then `cont`. True on overall success.
+    fn run(&mut self, ast: &'a Ast, pos: usize, cont: &mut Cont<'a, '_>) -> bool {
+        if !self.step() {
+            return false;
+        }
+        self.depth += 1;
+        let ok = self.run_inner(ast, pos, cont);
+        self.depth -= 1;
+        ok
+    }
+
+    /// Literal template for the items after a class run: single
+    /// bytes plus already-captured backreference text
+    /// (`.* \1=\2` -> `" " + cap1 + "="`). Stops at the first
+    /// item that is not fixed text. The run can only end where
+    /// this template occurs.
+    fn lit_template(&self, rest: &'a [Ast]) -> Vec<u8> {
+        let mut lit: Vec<u8> = Vec::new();
+        for it in rest {
+            match it {
+                Ast::Class(cc) => match class_is_single(cc) {
+                    Some(b) => lit.push(b),
+                    None => break,
+                },
+                Ast::Backref(idx) => match self.caps.get(*idx) {
+                    Some((a, b)) if b > a => lit.extend_from_slice(&self.hay[a..b]),
+                    _ => break,
+                },
+                _ => break,
+            }
+            if lit.len() > 256 {
+                break;
+            }
+        }
+        lit
+    }
+
+    /// Ends in `[pos+lo, pos+run]` where `lit` occurs, in
+    /// priority order (greedy: longest run first).
+    fn lit_ends(&self, lit: &[u8], pos: usize, lo: usize, run: usize, greedy: bool) -> Vec<usize> {
+        let mut ends: Vec<usize> = Vec::new();
+        let mut at = pos + lo;
+        // Bound the search to the run: an occurrence starting
+        // past `pos + run` cannot end this run, and searching
+        // for it would scan arbitrarily far into the haystack.
+        let hay = &self.hay[..(pos + run + lit.len()).min(self.hay.len())];
+        while at <= pos + run {
+            match super::find_substring(hay, lit, at) {
+                Some(i) if i <= pos + run => {
+                    ends.push(i);
+                    at = i + 1;
+                }
+                _ => break,
+            }
+        }
+        if greedy {
+            ends.reverse();
+        }
+        ends
+    }
+
+    fn class_run(&self, c: &Class, pos: usize, cap: usize) -> usize {
+        let mut run = 0usize;
+        while run < cap && pos + run < self.hay.len() && class_has(c, self.hay[pos + run]) {
+            run += 1;
+        }
+        run
+    }
+
+    fn run_seq(&mut self, items: &'a [Ast], pos: usize, cont: &mut Cont<'a, '_>) -> bool {
+        match items.split_first() {
+            None => cont(self, pos),
+            Some((first, rest)) => {
+                // `<class run><literal>...` (`.*repeat=\1`,
+                // `\w+ \1` shapes): the run can only end where
+                // the following literal template occurs, so jump
+                // between occurrences (in priority order) instead
+                // of trying every run length. Same when the run
+                // is captured: `(\w+) \1` ends only at a space.
+                // (class, min, max, greedy, capture index)
+                type RunShape<'c> = (&'c Class, u32, Option<u32>, bool, Option<usize>);
+                let run_shape: Option<RunShape<'_>> = match first {
+                    Ast::Repeat {
+                        node,
+                        min,
+                        max,
+                        greedy,
+                    } => match node.as_ref() {
+                        Ast::Class(c) => Some((c, *min, *max, *greedy, None)),
+                        _ => None,
+                    },
+                    Ast::Capture { idx, node } => match node.as_ref() {
+                        Ast::Repeat {
+                            node,
+                            min,
+                            max,
+                            greedy,
+                        } => match node.as_ref() {
+                            Ast::Class(c) => Some((c, *min, *max, *greedy, Some(*idx))),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((c, min, max, greedy, cap_idx)) = run_shape {
+                    let lit = self.lit_template(rest);
+                    if !lit.is_empty() {
+                        let cap = max.map_or(usize::MAX, |m| m as usize);
+                        let run = self.class_run(c, pos, cap);
+                        self.steps += run as u64;
+                        let lo = min as usize;
+                        if run < lo {
+                            return false;
+                        }
+                        for end in self.lit_ends(&lit, pos, lo, run, greedy) {
+                            let saved = cap_idx.map(|idx| {
+                                let old = self.caps.get(idx);
+                                self.caps.set(idx, Some((pos, end)));
+                                (idx, old)
+                            });
+                            if self.run_seq(rest, end, cont) {
+                                return true;
+                            }
+                            if let Some((idx, old)) = saved {
+                                self.caps.set(idx, old);
+                            }
+                        }
+                        return false;
+                    }
+                }
+                let mut next = |bt: &mut Bt<'a>, end: usize| bt.run_seq(rest, end, cont);
+                self.run(first, pos, &mut next)
+            }
+        }
+    }
+
+    fn run_inner(&mut self, ast: &'a Ast, pos: usize, cont: &mut Cont<'a, '_>) -> bool {
+        match ast {
+            Ast::Empty => cont(self, pos),
+            Ast::Class(c) => {
+                pos < self.hay.len() && class_has(c, self.hay[pos]) && cont(self, pos + 1)
+            }
+            Ast::Assert(a) => assert_ok_at(*a, self.hay, pos) && cont(self, pos),
+            Ast::Look {
+                node,
+                positive,
+                kind,
+            } => {
+                let key = ast as *const Ast as usize;
+                let idx = match self.looks.iter().position(|(k, _)| *k == key) {
+                    Some(i) => i,
+                    None => match Regex::from_ast((**node).clone()) {
+                        Ok(sub) => {
+                            self.looks.push((key, sub));
+                            self.looks.len() - 1
+                        }
+                        Err(_) => return false,
+                    },
+                };
+                // The sub-regex has no backreference (compile-time
+                // rule), so this cannot recurse into Bt.
+                self.looks[idx].1.look_ok(self.hay, pos, *positive, *kind) && cont(self, pos)
+            }
+            Ast::Concat(items) => self.run_seq(items, pos, cont),
+            Ast::Alt(alts) => {
+                for a in alts {
+                    if self.run(a, pos, cont) {
+                        return true;
+                    }
+                }
+                false
+            }
+            Ast::Capture { idx, node } => {
+                let (idx, saved) = (*idx, self.caps.get(*idx));
+                let mut next = |bt: &mut Bt<'a>, end: usize| {
+                    bt.caps.set(idx, Some((pos, end)));
+                    if cont(bt, end) {
+                        true
+                    } else {
+                        bt.caps.set(idx, saved);
+                        false
+                    }
+                };
+                self.run(node, pos, &mut next)
+            }
+            Ast::Backref(idx) => match self.caps.get(*idx) {
+                // Group did not participate on this path: fail
+                // (PCRE/fancy-regex behaviour).
+                None => false,
+                Some((a, b)) => {
+                    let text = &self.hay[a..b];
+                    self.hay[pos..].starts_with(text) && cont(self, pos + text.len())
+                }
+            },
+            Ast::Repeat {
+                node,
+                min,
+                max,
+                greedy,
+            } => self.repeat(node, *min, *max, *greedy, 0, pos, cont),
+        }
+    }
+
+    /// Match `node` repeated, `count` iterations already done,
+    /// at `pos`, then `cont`. Priority: greedy tries another
+    /// iteration first (once `min` is met, exit is the
+    /// fallback); lazy tries exit first.
+    #[allow(clippy::too_many_arguments)]
+    fn repeat(
+        &mut self,
+        node: &'a Ast,
+        min: u32,
+        max: Option<u32>,
+        greedy: bool,
+        count: u32,
+        pos: usize,
+        cont: &mut Cont<'a, '_>,
+    ) -> bool {
+        if !self.step() {
+            return false;
+        }
+        // Single-class run fast path: consume the maximal run,
+        // then try lengths in priority order. No per-byte
+        // recursion, and the continuation sees each candidate
+        // end exactly as backtracking would produce it.
+        if let Ast::Class(c) = node {
+            let cap = max.map_or(usize::MAX, |m| (m - count) as usize);
+            let mut run = 0usize;
+            while run < cap && pos + run < self.hay.len() && class_has(c, self.hay[pos + run]) {
+                run += 1;
+            }
+            self.steps += run as u64;
+            let lo = min.saturating_sub(count) as usize;
+            if run < lo {
+                return false;
+            }
+            if greedy {
+                for k in (lo..=run).rev() {
+                    if cont(self, pos + k) {
+                        return true;
+                    }
+                }
+                false
+            } else {
+                for k in lo..=run {
+                    if cont(self, pos + k) {
+                        return true;
+                    }
+                }
+                false
+            }
+        } else {
+            let can_more = max.map_or(true, |m| count < m);
+            // One more iteration, then re-enter repeat (or exit
+            // on an empty iteration: further iterations would
+            // also be empty, and they can pad the count up to
+            // `min`, e.g. `(a?){2}` on "").
+            macro_rules! try_more {
+                () => {
+                    if can_more {
+                        let mut next = |bt: &mut Bt<'a>, end: usize| {
+                            if end == pos {
+                                cont(bt, end)
+                            } else {
+                                bt.repeat(node, min, max, greedy, count + 1, end, cont)
+                            }
+                        };
+                        self.run(node, pos, &mut next)
+                    } else {
+                        false
+                    }
+                };
+            }
+            if count < min {
+                try_more!()
+            } else if greedy {
+                try_more!() || cont(self, pos)
+            } else {
+                cont(self, pos) || try_more!()
+            }
+        }
+    }
+}
+
+impl Regex {
+    /// Anchored backtracking attempt at `start` for
+    /// backreference patterns. Step budget per attempt:
+    /// `100_000 + 16 * remaining bytes` (see module docs).
+    fn bt_anchored(&self, hay: &[u8], start: usize, target: Option<usize>) -> Option<usize> {
+        let ast = self.bt_ast.as_ref()?;
+        if start > hay.len() {
+            return None;
+        }
+        let mut bt = Bt {
+            hay,
+            caps: Caps::new(self.n_groups + 1),
+            steps: 0,
+            limit: 100_000 + 16 * (hay.len() - start) as u64,
+            depth: 0,
+            target,
+            end: start,
+            looks: Vec::new(),
+        };
+        let mut done = |bt: &mut Bt<'_>, pos: usize| {
+            if bt.target.map_or(true, |t| t == pos) {
+                bt.end = pos;
+                true
+            } else {
+                false
+            }
+        };
+        if bt.run(ast, start, &mut done) {
+            Some(bt.end)
+        } else {
+            None
+        }
     }
 }
 
@@ -4144,7 +4851,6 @@ mod tests {
             "(?!a)+",
             "(?<=a)*",
             "(?<!a)+",
-            "(?P<n>a)",
             "a{3,2}",
             "[z-a]",
             "a\\",
@@ -4156,7 +4862,6 @@ mod tests {
             r"(?<=.*x)b",
             r"(?<=(?:ab|a+)c)b",
             r"(?<=a{1025})b",
-            "(?<x>a)b",
             "(?<a)b",
         ] {
             assert!(Regex::new(pat).is_err(), "expected error: {pat}");
@@ -4560,6 +5265,116 @@ mod tests {
         );
         assert_eq!(Regex::new(r"ms=\d{2,3}\b").unwrap().count(&hay), 5000 - 60);
         assert_eq!(Regex::new(r"\d{4}-\d{2}-\d{2}").unwrap().count(&hay), 5000);
+    }
+
+    #[test]
+    fn backreferences_numbered() {
+        assert_eq!(m(r"(\w+) \1", b"the the cat"), Some((0, 7)));
+        assert_eq!(m(r"(\w+) \1", b"the cat"), None);
+        assert_eq!(m(r"(\w+) \1", b"a bb bb c"), Some((2, 7)));
+        // Greedy capture backtracks to a shorter word.
+        assert_eq!(m(r"(\w+)\1", b"abcabc"), Some((0, 6)));
+        assert_eq!(m(r"(\w+)\1", b"aaaa"), Some((0, 4)));
+        // Two groups, both referenced.
+        assert_eq!(
+            m(r"(\w+)=(\w+) \1=\2", b"x user=alice user=alice y"),
+            Some((2, 23))
+        );
+        assert_eq!(m(r"(\w+)=(\w+) \1=\2", b"user=alice user=bob"), None);
+        // Alternation capture.
+        assert_eq!(m(r"(ERROR|WARN) .* \1", b"WARN x WARN"), Some((0, 11)));
+        assert_eq!(m(r"(ERROR|WARN) .* \1", b"WARN x ERROR"), None);
+        // Nested groups: \1 outer, \2 inner.
+        assert_eq!(m(r"((\w+)-) \2 \1", b"ab- ab ab-"), Some((0, 10)));
+        // Repeated group captures its last iteration.
+        assert_eq!(m(r"(a|b)+ \1", b"ab b"), Some((0, 4)));
+        assert_eq!(m(r"(a|b)+ \1", b"ab a"), None);
+        // Optional group that did not participate: backref fails,
+        // the other alternative can still match.
+        assert_eq!(m(r"(a)?b \1", b"b "), None);
+        assert_eq!(m(r"(a)?b \1", b"ab a"), Some((0, 4)));
+        assert_eq!(m(r"((a)|b) \2", b"b "), None);
+        // Empty capture matches empty.
+        assert_eq!(m(r"(a*)b\1", b"ba"), Some((0, 1))); // empty capture, empty backref
+        assert_eq!(m(r"(a*)b\1", b"aabaa"), Some((0, 5)));
+        // Quantified backreference.
+        assert_eq!(m(r"(ab) \1+", b"ab ababab"), Some((0, 9)));
+        assert_eq!(m(r"(ab) \1{2}", b"ab abab"), Some((0, 7)));
+        // Case-sensitive exact bytes.
+        assert_eq!(m(r"(\w+) \1", b"Ab ab"), None);
+        // Anchors and boundaries around backreferences.
+        assert_eq!(m(r"^(\w+) \1$", b"hey hey"), Some((0, 7)));
+        assert_eq!(m(r"\b(\w+) \1\b", b"x hey hey y"), Some((2, 9)));
+        // Count / find_from over multiple matches.
+        let re = Regex::new(r"(\w+) \1").unwrap();
+        assert_eq!(re.count(b"a a b b c d"), 2);
+        assert_eq!(re.find_from(b"a a b b", 3), Some((4, 7)));
+        assert!(re.is_match(b"zz zz"));
+        // Literal prefix prefilter shape.
+        assert_eq!(
+            m(r"status=(\d+) status=\1", b"xx status=404 status=404 yy"),
+            Some((3, 24))
+        );
+        // Lookahead combined with a backreference.
+        assert_eq!(m(r"(?=\w+ )(\w+) \1", b"hey hey"), Some((0, 7)));
+    }
+
+    #[test]
+    fn backreferences_named() {
+        assert_eq!(m(r"(?P<w>\w+) \k<w>", b"the the"), Some((0, 7)));
+        assert_eq!(m(r"(?<w>\w+) \k<w>", b"the the"), Some((0, 7)));
+        assert_eq!(m(r"(?P<w>\w+) (?P=w)", b"the the"), Some((0, 7)));
+        assert_eq!(
+            m(r"(?P<lvl>ERROR|WARN) .* \k<lvl>", b"ERROR x ERROR"),
+            Some((0, 13))
+        );
+        assert_eq!(m(r"(?P<lvl>ERROR|WARN) .* \k<lvl>", b"ERROR x WARN"), None);
+        // Named group is also numbered.
+        assert_eq!(m(r"(?P<w>\w+) \1", b"the the"), Some((0, 7)));
+        // Named group without any backreference still matches
+        // (and takes the non-backtracking engines).
+        assert_eq!(m(r"(?P<w>\w+)@(?P<h>\w+)", b"a user@host b"), Some((2, 11)));
+    }
+
+    #[test]
+    fn backreference_errors() {
+        for pat in [
+            r"\1",                // no group 1
+            r"(a) \2",            // group 2 undefined
+            r"(\1)",              // self reference (not yet closed)
+            r"\1(a)",             // forward reference
+            r"(?P<w>a) (?P<w>b)", // duplicate name
+            r"(?P<1w>a)",         // invalid name
+            r"(?P<>a)",           // empty name
+            r"(?<w>a) \k<x>",     // undefined name
+            r"(?<w>a) (?P=x)",    // undefined name
+            r"(?<w>a) \kw",       // \k without <...>
+            r"(?=(a)) \1",        // group defined inside lookahead
+            r"(a) (?=\1)",        // backreference inside lookahead
+            r"(a) (?<=\1)",       // backreference inside lookbehind
+            r"(?<w>a",            // unclosed named group
+        ] {
+            assert!(Regex::new(pat).is_err(), "expected error: {pat}");
+        }
+    }
+
+    #[test]
+    fn backreference_bounded() {
+        // Catastrophic shape: the step budget fails the attempt
+        // instead of hanging. (An unbounded engine would also
+        // eventually answer None here; the bound only risks
+        // missing a match on shapes whose search exceeds it.)
+        let mut hay = vec![b'a'; 32];
+        hay.push(b'b');
+        let re = Regex::new(r"(a+)+\1$").unwrap();
+        assert!(!re.is_match(&hay));
+        // Same shape with a real match is found fast.
+        let hay2 = vec![b'a'; 32];
+        assert!(re.is_match(&hay2));
+        // Deep multi-byte repeat hits the depth cap, not the stack.
+        let hay3 = b"ab".repeat(50_000);
+        let re3 = Regex::new(r"(ab)+ \1").unwrap();
+        assert!(!re3.is_match(&hay3));
     }
 
     #[test]

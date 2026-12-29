@@ -465,3 +465,69 @@ complete on this buffer. fancy-regex still supports
 unbounded lookbehind and backreferences, which fast::Regex
 does not; shared subset only. Lookahead bench re-run after
 this change: no regression (11/12 WIN, one tie, as round 13).
+
+## Round 15: bounded backreferences in fast::Regex
+
+`fast::Regex` now supports a bounded backreference subset:
+numbered `\1`-`\9`, named groups `(?P<name>...)` /
+`(?<name>...)` referenced as `\k<name>` or `(?P=name)`. A
+backreference matches the exact bytes its group most
+recently captured (case-sensitive); a group that did not
+participate fails the backreference. The referenced group
+must be closed before the reference (no forward/self
+references), and backreferences may not appear inside
+lookaround nor reference a group defined inside lookaround
+— compile errors, not approximations. No capture extraction
+API.
+
+Patterns containing a backreference cannot run on the
+DFA/Pike/plan engines, so they run a backtracking matcher
+over the AST with the usual literal/first-byte prefilters
+locating candidate starts, single-class runs matched as
+runs, and `<run><literal>` shapes jumping between literal
+occurrences (including captured-text templates like
+`.* \1=\2`). Backtracking is explicitly bounded: a step
+budget per anchored attempt (`100_000 + 16 * remaining
+bytes`) and a recursion-depth cap; exceeding either fails
+that attempt instead of hanging, which can miss a match an
+unbounded engine would eventually find — the same trade
+fancy-regex makes with its backtrack limit, except this API
+has no error channel, so the attempt simply fails. Patterns
+without backreferences keep the linear-time guarantee. The
+`search`/`tgrep` engine is unchanged and still rejects
+backreferences.
+
+10MB log extended with repeated fields at line end
+(`repeat=<level> <user> <status> user2=<user>
+w2=worker-<id>`, since backreference shapes need duplicated
+text), count, 7 interleaved rounds, identical match spans
+(not just counts) asserted against fancy-regex 0.22 where
+it completes, min ms
+(`cargo run --release --example bench_backref`). VM
+contended during the recorded run (medians well above
+mins on several rows); ratios are min/min:
+
+| pattern | count | round 15 | fancy-regex 0.22 | verdict |
+|---|---|---|---|---|
+| `(ERROR\|WARN\|INFO\|FATAL) .*repeat=\1` | 76419 | **83.32** | 934.33 | WIN |
+| `(?P<lvl>ERROR\|WARN) .*repeat=\k<lvl>` | 3301 | **3.55** | 1087.77 | WIN |
+| `(?<lvl>ERROR\|WARN\|FATAL) .*repeat=(?P=lvl)` | 3370 | **19.12** | 862.76 | WIN |
+| `user=(\w+) .*user2=\1` | 76419 | **70.06** | 182.92 | WIN |
+| `status=(\d+) .*repeat=\w+ \w+ \1` | 76419 | **83.38** | 218.91 | WIN |
+| `worker-(\d+) .*w2=worker-\1` | 76419 | **73.19** | 131.41 | WIN |
+| `([A-Z]+) .*repeat=\1` | 76419 | **60.67** | 203.49 | WIN |
+| `(\w+) \1` | 4204 | **785.47** | 1220.51 | WIN |
+| `(.)\1` | 166362 | **569.84** | 658.86 | WIN |
+| `(\d+) .* \1` | 76419 | **280.10** | 1105.18 | WIN |
+| `(FATAL) .*repeat=\1` | 69 | **0.50** | 72.95 | WIN |
+| `msg="(\w+) \w+" .*repeat=\1` (no match) | 0 | **59.16** | backtrack-limit error | WIN (fancy-regex does not complete) |
+| `(\w+)=(\w+) .* \1=\2` (no match) | 0 | **1389.03** | backtrack-limit error | WIN (fancy-regex does not complete) |
+
+11/11 timed WIN, plus two no-match shapes fancy-regex does
+not complete on this buffer. The two dense-candidate shapes
+(`(\w+) \1`, `(.)\1`) are the closest, as expected: nearly
+every position is a candidate and there is no literal
+prefilter to exploit. fancy-regex still supports unbounded
+lookbehind, forward/self backreferences, and backreferences
+inside lookaround, which fast::Regex does not; shared
+subset only.
