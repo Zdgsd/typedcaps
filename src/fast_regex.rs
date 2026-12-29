@@ -7,11 +7,14 @@
 //! `\d \w \s \D \W \S`, anchors `^ $ \A \z \b \B` (`^`/`$` are text anchors; no multiline flag), quantifiers
 //! `* + ? {n} {n,} {n,m}` greedy and lazy (`*?` etc.), alternation
 //! `|`, groups `(...)` and `(?:...)`, lookahead `(?=...)` /
-//! `(?!...)`, and escapes of punctuation plus `\n \r \t`. Not
-//! supported: backreferences, lookbehind, Unicode
+//! `(?!...)`, bounded-width lookbehind `(?<=...)` / `(?<!...)`
+//! (the inner pattern must have a finite maximum length, at most
+//! 1024 bytes; unbounded forms like `(?<=a+)` are a compile
+//! error), and escapes of punctuation plus `\n \r \t`. Not
+//! supported: backreferences, unbounded lookbehind, Unicode
 //! classes/properties, flags, named groups, capture extraction
 //! (groups structure the pattern only, including inside
-//! lookahead).
+//! lookaround).
 //!
 //! Search strategy, fastest first: literal alternations use the
 //! crate's Teddy multi-literal scan; a required literal prefix (or
@@ -24,17 +27,24 @@
 //! leftmost-first semantics exactly, including alternation and
 //! lazy quantifiers. The Pike VM remains the fallback when the
 //! DFA is not applicable (too many byte classes / states).
-//! Lookahead is a zero-width assertion evaluated by an anchored
-//! sub-match at the current position (the inner pattern is itself
-//! a compiled `Regex`, so lookahead nests); patterns containing
-//! it skip the DFA and run the anchored plan / Pike VM, with the
-//! literal and first-byte prefilters still applied. Inner
-//! anchors (`^`, `$`, `\b`) see the full haystack and position.
-//! Cost note: each position a thread reaches a lookahead pays an
-//! anchored sub-match, so shapes like `(?=.*x)` attempted at
-//! every position are quadratic in the worst case — the same
-//! shape is quadratic in backtracking engines too; literal-led
-//! lookaheads (`ERROR(?= status=5)`) stay prefilter-cheap.
+//! Lookaround is a zero-width assertion evaluated by an anchored
+//! sub-match (the inner pattern is itself a compiled `Regex`, so
+//! lookaround nests): lookahead at the current position,
+//! lookbehind ending exactly at the current position, trying
+//! every start in its bounded width range (a fixed-width
+//! lookbehind tries exactly one start). Patterns containing
+//! lookaround skip the DFA and run the anchored plan / Pike VM,
+//! with the literal and first-byte prefilters still applied — a
+//! literal inside a positive lookbehind is a required literal at
+//! a negative offset, so `(?<=status=)\d+` takes candidates
+//! from `status=` occurrences. Inner anchors (`^`, `$`, `\b`)
+//! see the full haystack and position. Cost note: each position
+//! a thread reaches a lookaround pays an anchored sub-match, so
+//! shapes like `(?=.*x)` attempted at every position are
+//! quadratic in the worst case — the same shape is quadratic in
+//! backtracking engines too; literal-led lookarounds
+//! (`ERROR(?= status=5)`, `(?<=status=)\d+`) stay
+//! prefilter-cheap.
 //!
 //! ```
 //! let re = typedcaps::fast::Regex::new(r"status=\d+").unwrap();
@@ -136,6 +146,7 @@ enum Ast {
     Look {
         node: Box<Ast>,
         positive: bool,
+        kind: LookKind,
     },
     Concat(Vec<Ast>),
     Alt(Vec<Ast>),
@@ -145,6 +156,16 @@ enum Ast {
         max: Option<u32>,
         greedy: bool,
     },
+}
+
+/// Lookaround direction. `Behind(min, max)` is the bounded
+/// width range of the inner pattern: it must match some
+/// substring ending at the current position, of length in
+/// `min..=max` (compile-time checked finite, max <= 1024).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LookKind {
+    Ahead,
+    Behind(usize, usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,24 +336,38 @@ impl<'a> Parser<'a> {
         match self.bump() {
             None => Err(self.err("unexpected end of pattern")),
             Some(b'(') => {
-                let mut look: Option<bool> = None;
+                // (positive, behind)
+                let mut look: Option<(bool, bool)> = None;
                 if self.peek() == Some(b'?') {
                     match self.pat.get(self.pos + 1) {
                         Some(b':') => self.pos += 2,
                         Some(b'=') => {
-                            look = Some(true);
+                            look = Some((true, false));
                             self.pos += 2;
                         }
                         Some(b'!') => {
-                            look = Some(false);
+                            look = Some((false, false));
                             self.pos += 2;
                         }
-                        Some(b'<') => {
-                            return Err(self.err("lookbehind is not supported"));
-                        }
+                        Some(b'<') => match self.pat.get(self.pos + 2) {
+                            Some(b'=') => {
+                                look = Some((true, true));
+                                self.pos += 3;
+                            }
+                            Some(b'!') => {
+                                look = Some((false, true));
+                                self.pos += 3;
+                            }
+                            _ => {
+                                return Err(self.err(
+                                    "unsupported group syntax (only (?:...), (?=...), (?!...), (?<=...), (?<!...))",
+                                ));
+                            }
+                        },
                         _ => {
-                            return Err(self
-                                .err("unsupported group syntax (only (?:...), (?=...), (?!...))"));
+                            return Err(self.err(
+                                "unsupported group syntax (only (?:...), (?=...), (?!...), (?<=...), (?<!...))",
+                            ));
                         }
                     }
                 }
@@ -341,10 +376,31 @@ impl<'a> Parser<'a> {
                     return Err(self.err("unclosed group"));
                 }
                 match look {
-                    Some(positive) => Ok(Ast::Look {
-                        node: Box::new(inner),
-                        positive,
-                    }),
+                    Some((positive, behind)) => {
+                        let kind = if behind {
+                            let (min, max) = ast_len(&inner);
+                            match max {
+                                None => {
+                                    return Err(self.err(
+                                        "lookbehind must have bounded width (no unbounded quantifiers inside (?<=...) / (?<!...))",
+                                    ));
+                                }
+                                Some(m) if m > 1024 => {
+                                    return Err(
+                                        self.err("lookbehind width too large (max 1024 bytes)")
+                                    );
+                                }
+                                Some(m) => LookKind::Behind(min, m),
+                            }
+                        } else {
+                            LookKind::Ahead
+                        };
+                        Ok(Ast::Look {
+                            node: Box::new(inner),
+                            positive,
+                            kind,
+                        })
+                    }
                     None => Ok(inner),
                 }
             }
@@ -480,10 +536,11 @@ enum Inst {
     Split(usize, usize), // prefer first
     Jmp(usize),
     Assert(Assert, usize),
-    /// Zero-width lookahead: index into `Regex::looks`, polarity,
-    /// next pc. Thread proceeds iff the sub-regex anchored-matches
-    /// at the current position equals the polarity.
-    Look(usize, bool, usize),
+    /// Zero-width lookaround: index into `Regex::looks`,
+    /// polarity, direction/width, next pc. Thread proceeds iff
+    /// the sub-regex lookaround test at the current position
+    /// equals the polarity.
+    Look(usize, bool, LookKind, usize),
     Match,
 }
 
@@ -499,7 +556,9 @@ impl Compiler {
     }
     fn patch(&mut self, at: usize, to: usize) {
         match &mut self.prog[at] {
-            Inst::Class(_, n) | Inst::Jmp(n) | Inst::Assert(_, n) | Inst::Look(_, _, n) => *n = to,
+            Inst::Class(_, n) | Inst::Jmp(n) | Inst::Assert(_, n) | Inst::Look(_, _, _, n) => {
+                *n = to
+            }
             Inst::Split(a, b) => {
                 if *a == usize::MAX {
                     *a = to;
@@ -526,11 +585,15 @@ impl Compiler {
                 let pc = self.emit(Inst::Assert(*a, usize::MAX));
                 Ok((pc, vec![pc]))
             }
-            Ast::Look { node, positive } => {
+            Ast::Look {
+                node,
+                positive,
+                kind,
+            } => {
                 let sub = Regex::from_ast((**node).clone())?;
                 let idx = self.looks.len();
                 self.looks.push(sub);
-                let pc = self.emit(Inst::Look(idx, *positive, usize::MAX));
+                let pc = self.emit(Inst::Look(idx, *positive, *kind, usize::MAX));
                 Ok((pc, vec![pc]))
             }
             Ast::Concat(items) => {
@@ -678,7 +741,9 @@ impl Compiler {
 fn patch_outs(prog: &mut [Inst], outs: &[usize], to: usize) {
     for &p in outs {
         match &mut prog[p] {
-            Inst::Class(_, n) | Inst::Jmp(n) | Inst::Assert(_, n) | Inst::Look(_, _, n) => *n = to,
+            Inst::Class(_, n) | Inst::Jmp(n) | Inst::Assert(_, n) | Inst::Look(_, _, _, n) => {
+                *n = to
+            }
             Inst::Split(a, b) => {
                 if *a == usize::MAX {
                     *a = to;
@@ -840,9 +905,9 @@ fn ast_len(ast: &Ast) -> (usize, Option<usize>) {
             let mut max = Some(0usize);
             for it in items {
                 let (a, b) = ast_len(it);
-                min += a;
+                min = min.saturating_add(a);
                 max = match (max, b) {
-                    (Some(x), Some(y)) => Some(x + y),
+                    (Some(x), Some(y)) => Some(x.saturating_add(y)),
                     _ => None,
                 };
             }
@@ -864,9 +929,9 @@ fn ast_len(ast: &Ast) -> (usize, Option<usize>) {
         Ast::Repeat { node, min, max, .. } => {
             let (a, b) = ast_len(node);
             (
-                a * (*min as usize),
+                a.saturating_mul(*min as usize),
                 match (max, b) {
-                    (Some(m), Some(b)) => Some(b * (*m as usize)),
+                    (Some(m), Some(b)) => Some(b.saturating_mul(*m as usize)),
                     (Some(0), _) => Some(0),
                     _ => None,
                 },
@@ -921,9 +986,103 @@ fn first_set(ast: &Ast) -> Option<Class> {
     }
 }
 
-/// Longest required literal with its (min, max) offset in a match;
-/// max None = unbounded offset.
-fn required_literal_offset(ast: &Ast) -> (Vec<u8>, usize, Option<usize>) {
+/// Literal every match of `ast` ends with (possibly empty):
+/// trailing literal run of a concat, common suffix of
+/// alternation branches, last copy of a mandatory repeat.
+/// Zero-width items are transparent.
+fn suffix_literal(ast: &Ast) -> Vec<u8> {
+    fn exact(ast: &Ast, out: &mut Vec<u8>) -> bool {
+        match ast {
+            Ast::Class(c) => match class_is_single(c) {
+                Some(b) => {
+                    out.push(b);
+                    true
+                }
+                None => false,
+            },
+            Ast::Concat(items) => items.iter().all(|i| exact(i, out)),
+            Ast::Repeat { node, min, max, .. } if *max == Some(*min) => {
+                let mut one = Vec::new();
+                if exact(node, &mut one) {
+                    for _ in 0..*min {
+                        out.extend_from_slice(&one);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            Ast::Empty => true,
+            _ => false,
+        }
+    }
+    match ast {
+        Ast::Concat(items) => {
+            let mut suffix: Vec<u8> = Vec::new();
+            for it in items.iter().rev() {
+                match it {
+                    Ast::Assert(_) | Ast::Look { .. } | Ast::Empty => continue,
+                    _ => {
+                        let mut lit = Vec::new();
+                        if exact(it, &mut lit) {
+                            lit.extend_from_slice(&suffix);
+                            suffix = lit;
+                        } else {
+                            let inner = suffix_literal(it);
+                            let mut full = inner;
+                            full.extend_from_slice(&suffix);
+                            return full;
+                        }
+                    }
+                }
+            }
+            suffix
+        }
+        Ast::Alt(alts) => {
+            let mut common: Option<Vec<u8>> = None;
+            for a in alts {
+                let suf = suffix_literal(a);
+                common = Some(match common {
+                    None => suf,
+                    Some(prev) => {
+                        let mut n = 0;
+                        while n < prev.len()
+                            && n < suf.len()
+                            && prev[prev.len() - 1 - n] == suf[suf.len() - 1 - n]
+                        {
+                            n += 1;
+                        }
+                        prev[prev.len() - n..].to_vec()
+                    }
+                });
+                if common.as_ref().is_some_and(|c| c.is_empty()) {
+                    break;
+                }
+            }
+            common.unwrap_or_default()
+        }
+        Ast::Repeat { node, min, .. } if *min >= 1 => {
+            let mut lit = Vec::new();
+            if exact(node, &mut lit) && !lit.is_empty() {
+                let mut full = Vec::new();
+                for _ in 0..*min {
+                    full.extend_from_slice(&lit);
+                }
+                full
+            } else {
+                suffix_literal(node)
+            }
+        }
+        Ast::Class(c) => class_is_single(c).map(|b| vec![b]).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Longest required literal with its (min, max) offset relative
+/// to the match start (negative for a literal inside a positive
+/// lookbehind, which sits before the match); max None =
+/// unbounded offset.
+fn required_literal_offset(ast: &Ast) -> (Vec<u8>, isize, Option<isize>) {
     fn exact_literal(ast: &Ast, out: &mut Vec<u8>) -> bool {
         match ast {
             Ast::Class(c) => match class_is_single(c) {
@@ -960,9 +1119,9 @@ fn required_literal_offset(ast: &Ast) -> (Vec<u8>, usize, Option<usize>) {
     }
     fn walk(
         ast: &Ast,
-        min_off: usize,
-        max_off: Option<usize>,
-        best: &mut (Vec<u8>, usize, Option<usize>),
+        min_off: isize,
+        max_off: Option<isize>,
+        best: &mut (Vec<u8>, isize, Option<isize>),
     ) {
         match ast {
             Ast::Concat(items) => {
@@ -985,9 +1144,9 @@ fn required_literal_offset(ast: &Ast) -> (Vec<u8>, usize, Option<usize>) {
                         walk(it, mn, mx, best);
                     }
                     let (a, b) = ast_len(it);
-                    mn += a;
+                    mn += a as isize;
                     mx = match (mx, b) {
-                        (Some(x), Some(y)) => Some(x + y),
+                        (Some(x), Some(y)) => Some(x + y as isize),
                         _ => None,
                     };
                 }
@@ -1022,11 +1181,69 @@ fn required_literal_offset(ast: &Ast) -> (Vec<u8>, usize, Option<usize>) {
             // the lookahead position, so it is a required literal
             // at this offset (`\w+(?=@)` needs an `@`;
             // `(?=\d{4}-)\d{4}` needs `-` four bytes in). A
-            // negative lookahead requires absence, never presence.
+            // literal inside a positive lookbehind must occur
+            // ending within its width range before this position,
+            // so it is a required literal at a negative offset
+            // (`(?<=status=)\d+` needs `status=` ending exactly
+            // at the match start). Negative lookaround requires
+            // absence, never presence.
             Ast::Look {
                 node,
                 positive: true,
+                kind: LookKind::Ahead,
             } => walk(node, min_off, max_off, best),
+            Ast::Look {
+                node,
+                positive: true,
+                kind: LookKind::Behind(wmin, wmax),
+            } => {
+                // Two candidate required literals:
+                // (a) a literal suffix of the inner pattern ends
+                //     exactly at this position, whatever the
+                //     width: `(?<=\d{2,3} )` needs a space at
+                //     offset -1, `(?<=WARN |ERROR )` needs
+                //     `R ` at offset -2;
+                // (b) the longest literal inside, at a loose
+                //     offset range: `(?<=status=(?:200|404) )`
+                //     needs `status=` 11 bytes back, which beats
+                //     the 1-byte space suffix.
+                // Longer wins; ties go to the tighter offset
+                // range.
+                let mut cands: Vec<(Vec<u8>, isize, Option<isize>)> = Vec::new();
+                let mut inner: (Vec<u8>, isize, Option<isize>) = (Vec::new(), 0, Some(0));
+                walk(node, 0, Some(0), &mut inner);
+                if let (lit, omin, Some(omax)) = inner {
+                    if !lit.is_empty() {
+                        // Literal at start+omin..=start+omax for a
+                        // sub-match of length wmin..=wmax ending
+                        // here: relative to this position it is
+                        // at omin-wmax ..= omax-wmin.
+                        cands.push((
+                            lit,
+                            min_off + omin - *wmax as isize,
+                            max_off.map(|mx| mx + omax - *wmin as isize),
+                        ));
+                    }
+                }
+                let suffix = suffix_literal(node);
+                if !suffix.is_empty() {
+                    let len = suffix.len() as isize;
+                    cands.push((suffix, min_off - len, max_off.map(|mx| mx - len)));
+                }
+                for cand in cands {
+                    let better = if cand.0.len() != best.0.len() {
+                        cand.0.len() > best.0.len()
+                    } else {
+                        let range = |c: &(Vec<u8>, isize, Option<isize>)| {
+                            c.2.map_or(isize::MAX, |mx| mx - c.1)
+                        };
+                        range(&cand) < range(best)
+                    };
+                    if better {
+                        *best = cand;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1283,8 +1500,8 @@ enum PlanItem {
     Class(Class),
     Run(RunSpec),
     Assert(Assert),
-    /// Zero-width lookahead sub-regex + polarity.
-    Look(Box<Regex>, bool),
+    /// Zero-width lookaround sub-regex + polarity + direction.
+    Look(Box<Regex>, bool, LookKind),
     AltLit(Vec<Vec<u8>>),
     /// Alternation of class runs, e.g. `[A-Z]+|[a-z]+`.
     AltRun(Vec<RunSpec>),
@@ -1387,9 +1604,13 @@ fn plan_push(ast: &Ast, items: &mut Vec<PlanItem>) -> bool {
             items.push(PlanItem::Assert(*a));
             true
         }
-        Ast::Look { node, positive } => match Regex::from_ast((**node).clone()) {
+        Ast::Look {
+            node,
+            positive,
+            kind,
+        } => match Regex::from_ast((**node).clone()) {
             Ok(sub) => {
-                items.push(PlanItem::Look(Box::new(sub), *positive));
+                items.push(PlanItem::Look(Box::new(sub), *positive, *kind));
                 true
             }
             Err(_) => false,
@@ -1642,10 +1863,11 @@ fn plan_fail_skip(items: &[PlanItem], hay: &[u8], cand: usize) -> Option<usize> 
         return None;
     }
     if matches!(next, PlanItem::Look(..)) {
-        // Leading unbounded run + lookahead (`\d+(?= ms=)`): a
-        // start inside the run tries a subset of the lookahead
-        // positions the failed attempt already tried (same run
-        // end, shorter lengths), so the whole run can be skipped.
+        // Leading unbounded run + lookaround (`\d+(?= ms=)`,
+        // `\d+(?<=5)`): a start inside the run tries a subset
+        // of the lookaround positions the failed attempt already
+        // tried (same run end, shorter lengths), so the whole
+        // run can be skipped.
         if run.max.is_some() {
             return None;
         }
@@ -1721,11 +1943,11 @@ fn plan_run_len(
 
 const PLAN_MAX_STEPS: u32 = 4096;
 
-/// Zero-width plan item holds at `pos` (assertions, lookahead).
+/// Zero-width plan item holds at `pos` (assertions, lookaround).
 fn plan_zero_ok(item: &PlanItem, hay: &[u8], pos: usize) -> bool {
     match item {
         PlanItem::Assert(a) => assert_ok_at(*a, hay, pos),
-        PlanItem::Look(sub, positive) => sub.matches_at(hay, pos) == *positive,
+        PlanItem::Look(sub, positive, kind) => sub.look_ok(hay, pos, *positive, *kind),
         _ => unreachable!("plan_zero_ok on consuming item"),
     }
 }
@@ -1759,8 +1981,8 @@ fn plan_match_items(items: &[PlanItem], hay: &[u8], start: usize) -> Result<Opti
                 }
                 idx += 1;
             }
-            PlanItem::Look(sub, positive) => {
-                if sub.matches_at(hay, pos) != *positive {
+            PlanItem::Look(sub, positive, kind) => {
+                if !sub.look_ok(hay, pos, *positive, *kind) {
                     return Ok(None);
                 }
                 idx += 1;
@@ -2057,8 +2279,8 @@ fn plan_match_go(
                 Ok(None)
             }
         }
-        PlanItem::Look(sub, positive) => {
-            if sub.matches_at(hay, pos) == *positive {
+        PlanItem::Look(sub, positive, kind) => {
+            if sub.look_ok(hay, pos, *positive, *kind) {
                 plan_match_go(items, idx + 1, hay, pos, steps, cont)
             } else {
                 Ok(None)
@@ -2236,7 +2458,7 @@ pub struct Regex {
     start: usize,
     prefix: Vec<u8>,                 // literal every match starts with (may be empty)
     required: Vec<u8>,               // longest literal every match contains
-    req_off: (usize, Option<usize>), // offset range of `required`
+    req_off: (isize, Option<isize>), // offset range of `required` (negative: before match)
     first: Option<Class>,            // possible first bytes
     alt_literals: Vec<Vec<u8>>,      // set when pattern is literal alternation
     anchored: bool,
@@ -2247,7 +2469,7 @@ pub struct Regex {
     has_assert: bool,
     first_candidate: bool,
     plan: Option<Vec<PlanItem>>,
-    /// Compiled lookahead sub-regexes, indexed by `Inst::Look`.
+    /// Compiled lookaround sub-regexes, indexed by `Inst::Look`.
     looks: Vec<Regex>,
 }
 
@@ -2328,7 +2550,7 @@ impl Regex {
                 }
             }
         }
-        // Lookahead outcome depends on the haystack ahead of the
+        // Lookaround outcome depends on the haystack around the
         // position, which the DFA transition key cannot capture.
         let dfa_ok = distinct.len() <= 60 && prog.len() <= 8192 && compiler.looks.is_empty();
         let mut byte_class = [0u8; 256];
@@ -2385,6 +2607,62 @@ impl Regex {
             plan: build_plan(&ast),
             looks: compiler.looks,
         })
+    }
+
+    /// Lookaround test at `pos`: lookahead anchored at `pos`;
+    /// lookbehind matching some substring ending exactly at
+    /// `pos` with length in its bounded width range.
+    fn look_ok(&self, hay: &[u8], pos: usize, positive: bool, kind: LookKind) -> bool {
+        let holds = match kind {
+            LookKind::Ahead => self.matches_at(hay, pos),
+            LookKind::Behind(min, max) => {
+                if pos < min {
+                    false
+                } else if min == max {
+                    // Fixed width: the only possible start, and
+                    // every match of the inner pattern consumes
+                    // exactly `max` bytes, so an anchored match
+                    // there ends exactly at `pos`.
+                    self.matches_at(hay, pos - max)
+                } else {
+                    (pos.saturating_sub(max)..=pos - min)
+                        .any(|start| self.matches_ending_at(hay, start, pos))
+                }
+            }
+        };
+        holds == positive
+    }
+
+    /// Some match anchored at `start` ends exactly at `target`
+    /// (any path, not just the priority-first end: `a|ab` ending
+    /// at 2 in `ab`). Pike simulation without Match truncation,
+    /// so lower-priority threads keep going past an early Match.
+    fn matches_ending_at(&self, hay: &[u8], start: usize, target: usize) -> bool {
+        if let Some(plan) = &self.plan {
+            match plan_match(plan, hay, start) {
+                Ok(None) => return false,
+                Ok(Some(end)) if end == target => return true,
+                // A priority-first end elsewhere does not rule out
+                // another path ending at `target`: check exactly.
+                _ => {}
+            }
+        }
+        let mut vm = Vm::new(&self.prog, &self.looks);
+        vm.add_thread(self.start, hay, start);
+        let mut pos = start;
+        loop {
+            if pos == target {
+                return vm
+                    .clist
+                    .iter()
+                    .any(|&pc| matches!(self.prog[pc], Inst::Match));
+            }
+            if pos > target || vm.clist.is_empty() {
+                return false;
+            }
+            vm.step(hay, pos);
+            pos += 1;
+        }
     }
 
     /// Anchored match at `pos` (any end): the lookahead test.
@@ -2510,6 +2788,16 @@ impl Regex {
         if !self.anchored && self.required_candidate() {
             // Single candidate pass over required-literal hits.
             let (min_off, max_off) = (self.req_off.0, self.req_off.1.unwrap());
+            // Candidate starts for a required literal at `i`:
+            // i-max_off ..= i-min_off (offsets may be negative
+            // for a lookbehind literal, putting candidates
+            // after the literal occurrence).
+            let cand_range = |i: usize| {
+                (
+                    (i as isize - max_off).max(0) as usize,
+                    (i as isize - min_off).max(0) as usize,
+                )
+            };
             if self.required.len() >= 2 && Self::border_free(&self.required) {
                 let mut n = 0u64;
                 let mut next_allowed = 0usize;
@@ -2520,9 +2808,8 @@ impl Regex {
                     false,
                     false,
                     &mut |i, _| {
-                        if i >= min_off {
-                            let lo = i.saturating_sub(max_off);
-                            let hi = i - min_off;
+                        {
+                            let (lo, hi) = cand_range(i);
                             for cand in lo..=hi {
                                 if cand < next_allowed || tried_up_to.is_some_and(|t| cand <= t) {
                                     continue;
@@ -2545,12 +2832,11 @@ impl Regex {
                 }
             }
             let mut n = 0u64;
-            let mut pos = min_off;
+            let mut pos = 0usize;
             let mut next_allowed = 0usize;
             let mut tried_up_to: Option<usize> = None;
             while let Some(i) = super::find_substring(haystack, &self.required, pos) {
-                let lo = i.saturating_sub(max_off);
-                let hi = i.saturating_sub(min_off);
+                let (lo, hi) = cand_range(i);
                 for cand in lo..=hi {
                     if cand < next_allowed || tried_up_to.is_some_and(|t| cand <= t) {
                         continue;
@@ -2768,7 +3054,15 @@ impl Regex {
         match self.req_off.1 {
             Some(max_off) => {
                 max_off - self.req_off.0 <= 16
-                    && (self.required.len() >= 2 || super::byte_rarity(self.required[0]) <= 60)
+                    && max_off >= self.req_off.0
+                    && (self.required.len() >= 2
+                        || super::byte_rarity(self.required[0]) <= 60
+                        // Exact offset (e.g. the space ending a
+                        // lookbehind, `(?<=\d{2,3} )\w+`): each
+                        // occurrence determines one candidate
+                        // start, so even a common byte beats
+                        // attempting at every first-set byte.
+                        || max_off == self.req_off.0)
             }
             None => false,
         }
@@ -2794,7 +3088,7 @@ impl Regex {
         let items = self.plan.as_deref()?;
         let (r, lit): (&RunSpec, &[u8]) = match items {
             [PlanItem::Run(r), PlanItem::Lit(lit), ..] => (r, lit),
-            [PlanItem::Run(r), PlanItem::Look(sub, true), rest @ ..]
+            [PlanItem::Run(r), PlanItem::Look(sub, true, LookKind::Ahead), rest @ ..]
                 if rest
                     .iter()
                     .all(|it| matches!(it, PlanItem::Assert(_) | PlanItem::Look(..))) =>
@@ -2892,11 +3186,14 @@ impl Regex {
         // literal occurrences shifted back by the offset range.
         if self.required_candidate() {
             let max_off = self.req_off.1.unwrap();
-            let mut pos = from + self.req_off.0;
+            // The required literal may sit before the match
+            // (positive lookbehind): start searching far enough
+            // back that a match at `from` is not missed.
+            let mut pos = (from as isize + self.req_off.0).max(0) as usize;
             let mut tried_up_to: Option<usize> = None;
             while let Some(i) = super::find_substring(haystack, &self.required, pos) {
-                let lo = i.saturating_sub(max_off).max(from);
-                let hi = i.saturating_sub(self.req_off.0);
+                let lo = ((i as isize - max_off).max(0) as usize).max(from);
+                let hi = (i as isize - self.req_off.0).max(0) as usize;
                 for cand in lo..=hi {
                     if tried_up_to.is_some_and(|t| cand <= t) {
                         continue;
@@ -2911,7 +3208,12 @@ impl Regex {
             return None;
         }
         if !self.required.is_empty()
-            && super::find_substring(haystack, &self.required, from).is_none()
+            && super::find_substring(
+                haystack,
+                &self.required,
+                (from as isize + self.req_off.0).max(0) as usize,
+            )
+            .is_none()
         {
             return None;
         }
@@ -3052,8 +3354,8 @@ impl Regex {
                             return Ok(None);
                         }
                     }
-                    Inst::Look(idx, positive, to) => {
-                        if vm.looks[*idx].matches_at(hay, pos) == *positive {
+                    Inst::Look(idx, positive, kind, to) => {
+                        if vm.looks[*idx].look_ok(hay, pos, *positive, *kind) {
                             pc = *to;
                         } else {
                             return Ok(None);
@@ -3327,7 +3629,7 @@ impl<'r> Dfa<'r> {
                     }
                 }
                 // Unreachable: `dfa_ok` is false when the program
-                // contains lookahead. Treated as dead defensively.
+                // contains lookaround. Treated as dead defensively.
                 Inst::Look(..) => {}
                 Inst::Class(..) | Inst::Match => {
                     pcs.push(pc);
@@ -3698,8 +4000,8 @@ impl<'p> Vm<'p> {
                         self.stack.push(*to);
                     }
                 }
-                Inst::Look(idx, positive, to) => {
-                    if self.looks[*idx].matches_at(hay, pos) == *positive {
+                Inst::Look(idx, positive, kind, to) => {
+                    if self.looks[*idx].look_ok(hay, pos, *positive, *kind) {
                         self.stack.push(*to);
                     }
                 }
@@ -3833,8 +4135,29 @@ mod tests {
     #[test]
     fn errors() {
         for pat in [
-            "(abc", "[abc", "a**", "*a", r"\y", "(?<=a)b", "(?<!a)b", "(?=a)*", "(?!a)+",
-            "(?P<n>a)", "a{3,2}", "[z-a]", "a\\",
+            "(abc",
+            "[abc",
+            "a**",
+            "*a",
+            r"\y",
+            "(?=a)*",
+            "(?!a)+",
+            "(?<=a)*",
+            "(?<!a)+",
+            "(?P<n>a)",
+            "a{3,2}",
+            "[z-a]",
+            "a\\",
+            // Unbounded / over-wide lookbehind is rejected, not
+            // silently approximated.
+            r"(?<=a+)b",
+            r"(?<!a*)b",
+            r"(?<=a{2,})b",
+            r"(?<=.*x)b",
+            r"(?<=(?:ab|a+)c)b",
+            r"(?<=a{1025})b",
+            "(?<x>a)b",
+            "(?<a)b",
         ] {
             assert!(Regex::new(pat).is_err(), "expected error: {pat}");
         }
@@ -3913,6 +4236,87 @@ mod tests {
         assert_eq!(Regex::new(r"ERROR(?= status=5)").unwrap().count(&hay), 1);
         assert_eq!(Regex::new(r"\d+(?= ms=)").unwrap().count(&hay), 2002);
         assert_eq!(Regex::new(r"status=\d{3}(?!\d)").unwrap().count(&hay), 2002);
+    }
+
+    #[test]
+    fn lookbehind() {
+        // Positive / negative, zero-width (span excludes the look).
+        assert_eq!(m(r"(?<=status=)\d+", b"status=200 ms=3"), Some((7, 10)));
+        assert_eq!(m(r"(?<=status=)\d+", b"code=200"), None);
+        assert_eq!(m(r"(?<!status=)\d+", b"code=200"), Some((5, 8)));
+        assert_eq!(m(r"(?<!\$)\d+", b"a $5 b 7"), Some((7, 8)));
+        // At the very start there is nothing behind.
+        assert_eq!(m(r"(?<=a)b", b"b"), None);
+        assert_eq!(m(r"(?<!a)b", b"b"), Some((0, 1)));
+        // Fixed width with classes / alternation.
+        assert_eq!(m(r"(?<=\d{3} )\w+", b"404 NotFound"), Some((4, 12)));
+        assert_eq!(
+            m(r"(?<=ERROR |WARN )\w+", b"xx WARN slow yy"),
+            Some((8, 12))
+        );
+        // Variable bounded width: every start in range is tried,
+        // and any path ending at the position counts (`a|ab`
+        // ending at 2, not just the priority-first end at 1).
+        assert_eq!(m(r"(?<=a{2,3})b", b"aab"), Some((2, 3)));
+        assert_eq!(m(r"(?<=a{2,3})b", b"aaab"), Some((3, 4)));
+        assert_eq!(m(r"(?<=a{2,3})b", b"aaaab"), Some((4, 5)));
+        assert_eq!(m(r"(?<=a|ab)c", b"abc"), Some((2, 3)));
+        assert_eq!(m(r"(?<=ab|a)c", b"abc"), Some((2, 3)));
+        assert_eq!(m(r"(?<!a|ab)c", b"abc"), None);
+        assert_eq!(m(r"(?<=WARN |ERROR )\w+", b"WARN slow"), Some((5, 9)));
+        assert_eq!(m(r"(?<=WARN |ERROR )\w+", b"ERROR boom"), Some((6, 10)));
+        // Optional inside: width 0..=1.
+        assert_eq!(m(r"(?<=a?)b", b"b"), Some((0, 1)));
+        assert_eq!(m(r"(?<=a?)b", b"ab"), Some((1, 2)));
+        // Empty lookbehind: (?<=) always holds, (?<!) never.
+        assert_eq!(m(r"(?<=)a", b"a"), Some((0, 1)));
+        assert_eq!(m(r"(?<!)a", b"a"), None);
+        // Trailing lookbehind + run-length priority.
+        assert_eq!(m(r"\d+(?<=5)", b"took 125 ok"), Some((5, 8)));
+        assert_eq!(m(r"\d+(?<!5)", b"took 124 ok"), Some((5, 8)));
+        // Inner anchors see the full haystack.
+        assert_eq!(m(r"(?<=^ab)c", b"abc"), Some((2, 3)));
+        assert_eq!(m(r"(?<=^ab)c", b"xabc"), None);
+        assert_eq!(m(r"(?<=\bERROR )\w+", b"xx ERROR boom"), Some((9, 13)));
+        // Nested lookaround both ways.
+        assert_eq!(m(r"(?<=(?=ab)ab)c", b"abc"), Some((2, 3)));
+        assert_eq!(m(r"(?=(?<=a)b)bc", b"abc"), Some((1, 3)));
+        assert_eq!(m(r"(?<=(?<=x)ab)c", b"xabc"), Some((3, 4)));
+        // Alternation priority outside.
+        assert_eq!(m(r"(?:(?<=a)bc|b)", b"abc"), Some((1, 3)));
+        assert_eq!(m(r"(?:(?<=a)bc|b)", b"xbc"), Some((1, 2)));
+        // find_from at the match start: the required literal sits
+        // before `from` and must not be missed.
+        let re = Regex::new(r"(?<=status=)\d+").unwrap();
+        assert_eq!(re.find_from(b"status=200", 7), Some((7, 10)));
+        assert_eq!(re.find_from(b"status=200 status=404", 10), Some((18, 21)));
+        // Count, incl. the large-haystack candidate paths.
+        assert_eq!(
+            Regex::new(r"(?<=status=)\d+")
+                .unwrap()
+                .count(b"status=200 status=404 code=500"),
+            2
+        );
+        // Negative lookbehind only excludes the position right
+        // after `status=`; the digit suffix still matches.
+        assert_eq!(
+            Regex::new(r"(?<!status=)\d+")
+                .unwrap()
+                .count(b"status=200 code=404"),
+            2
+        );
+        let mut hay = Vec::new();
+        for i in 0..2000 {
+            hay.extend_from_slice(
+                format!("INFO user=u{} status={} ms=3\n", i % 7, 200 + i % 4).as_bytes(),
+            );
+        }
+        hay.extend_from_slice(b"ERROR status=500 ms=9\n");
+        assert!(hay.len() > 8192);
+        assert_eq!(Regex::new(r"(?<=status=)\d+").unwrap().count(&hay), 2001);
+        assert_eq!(Regex::new(r"(?<=ERROR status=)\d+").unwrap().count(&hay), 1);
+        assert_eq!(Regex::new(r"(?<=ms=)\d+").unwrap().count(&hay), 2001);
+        assert_eq!(Regex::new(r"(?<=status=)\d{3}").unwrap().count(&hay), 2001);
     }
 
     #[test]

@@ -13,10 +13,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   zero-width anchored sub-match. Literal/first-byte prefilters
   still apply (a literal inside a positive lookahead is a
   required literal); lookahead patterns run the anchored plan /
-  Pike VM instead of the lazy DFA. No lookbehind or
-  backreferences; the `search`/`tgrep` engine is unchanged.
-  Benchmarked against fancy-regex lookahead shapes in
-  COMPETITOR_MATRIX.md (round 13).
+  Pike VM instead of the lazy DFA. No backreferences; the
+  `search`/`tgrep` engine is unchanged. Benchmarked against
+  fancy-regex lookahead shapes in COMPETITOR_MATRIX.md
+  (round 13).
+- `fast::Regex`: positive/negative bounded-width lookbehind
+  `(?<=...)` / `(?<!...)`. The inner pattern must have a
+  finite maximum length (at most 1024 bytes); unbounded forms
+  like `(?<=a+)` are a compile error, not an approximation.
+  Fixed-width lookbehind tries exactly one start; variable
+  bounded width tries every start in range and accepts any
+  path ending exactly at the position. A literal inside a
+  positive lookbehind is a required literal at a negative
+  offset (suffix literals at an exact offset), so
+  `(?<=status=)\d+` takes candidates from `status=`
+  occurrences. No backreferences; the `search`/`tgrep` engine
+  is unchanged and still rejects lookaround. Benchmarked
+  against fancy-regex lookbehind shapes in
+  COMPETITOR_MATRIX.md (round 14).
 
 ## [0.1.4] - 2026-12-28
 

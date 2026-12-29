@@ -410,3 +410,58 @@ Two runs agreed; load ~0.5-1.7 during the cleaner runs:
 11/12 WIN, one sub-millisecond tie. fancy-regex still
 supports lookbehind and backreferences, which fast::Regex
 does not; shared subset only.
+
+## Round 14: bounded-width lookbehind in fast::Regex
+
+`fast::Regex` now supports positive and negative lookbehind,
+`(?<=...)` / `(?<!...)`, for inner patterns with a finite
+maximum length (at most 1024 bytes), including nesting,
+alternation, and variable bounded width (`(?<=a{2,3})`,
+`(?<=WARN |ERROR )`). Unbounded lookbehind (`(?<=a+)`,
+`(?<=.*x)`) is a compile error, not an approximation;
+fancy-regex accepts those shapes, fast::Regex does not.
+Evaluation is a zero-width anchored sub-match ending exactly
+at the current position: fixed width tries exactly one start,
+variable width tries every start in range and accepts any
+path ending at the position (`(?<=a|ab)c` matches `abc`).
+Patterns containing lookaround skip the lazy DFA and run the
+anchored plan / Pike VM, with prefilters still applied: a
+literal inside a positive lookbehind is a required literal
+at a negative offset, and a literal suffix of the inner
+pattern sits at an exact offset (`(?<=status=)\d+` takes
+candidates from `status=` occurrences, `(?<=\d{2,3} )\w+`
+from space occurrences, `(?<=WARN |ERROR )\w+` from `R `
+occurrences). Not supported: unbounded lookbehind,
+backreferences, capture extraction (including inside
+lookaround). The `search`/`tgrep` engine is unchanged and
+still rejects lookaround.
+
+Same 10MB log, count, 7 interleaved rounds, identical match
+spans (not just counts) asserted against fancy-regex 0.22
+where it completes, min ms
+(`cargo run --release --example bench_lookbehind`).
+Load ~2 during the recorded run:
+
+| pattern | count | round 14 | fancy-regex 0.22 | verdict |
+|---|---|---|---|---|
+| `(?<=status=)\d+` | 120981 | **6.06** | 136.24 | WIN |
+| `(?<=status=)\d{3}` | 120981 | **5.42** | 134.81 | WIN |
+| `(?<=ERROR )\w+` | 1230 | **0.44** | 111.65 | WIN |
+| `(?<=user=)\w+` | 120981 | **8.02** | 114.89 | WIN |
+| `(?<=worker-)\d+` | 120981 | **6.11** | 137.57 | WIN |
+| `(?<=ms=)\d+` | 120981 | **6.52** | 96.18 | WIN |
+| `(?<=status=(?:200\|404) )\w+` | 40119 | **8.51** | 730.08 | WIN |
+| `(?<=WARN \|ERROR )\w+` (variable width) | 5170 | **43.80** | 729.00 | WIN |
+| `(?<=\d{2,3} )\w+` (variable width) | 504238 | **51.59** | 516.91 | WIN |
+| `(?<!DEBUG )status=\d+` | 120981 | **6.32** | 530.23 | WIN |
+| `(?<!ERROR )\w+` | 2056677 | **78.53** | 356.04 | WIN |
+| `\d+(?<=5)` | 186533 | **82.84** | 287.20 | WIN |
+| `(?<=T\d{2}:)\d{2}` | 120981 | **5.38** | 571.68 | WIN |
+| `(?<=msg=")\w+` | 120981 | **7.35** | 113.32 | WIN |
+| `(?<=\$)\d+` (no match) | 0 | **0.23** | backtrack-limit error | WIN (fancy-regex does not complete) |
+
+14/14 timed WIN, plus one shape fancy-regex does not
+complete on this buffer. fancy-regex still supports
+unbounded lookbehind and backreferences, which fast::Regex
+does not; shared subset only. Lookahead bench re-run after
+this change: no regression (11/12 WIN, one tie, as round 13).
