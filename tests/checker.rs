@@ -162,6 +162,21 @@ fn json_output_is_machine_readable() {
 }
 
 #[test]
+fn unexercised_cap_warns_but_passes() {
+    // Mutation survivor (issue #3): a cap on a no-caller stub is
+    // enforced by neither layer. The checker must at least warn.
+    let (ok, out) = check("stub_caps.rs");
+    assert!(ok, "warning only, not error: {out}");
+    assert!(
+        out.contains("stub_fetch") && out.contains("never exercises Net"),
+        "{out}"
+    );
+    // exercised directly / through a callee: no warning
+    assert!(!out.contains("fn `real_read`"), "{out}");
+    assert!(!out.contains("fn `forwarding_read`"), "{out}");
+}
+
+#[test]
 fn unknown_flag_rejected() {
     let fixture = format!("{}/tests/fixtures/good.rs", env!("CARGO_MANIFEST_DIR"));
     let (ok, _out) = check_args(&["--bogus", &fixture]);

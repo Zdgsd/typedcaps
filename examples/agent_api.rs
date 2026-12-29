@@ -35,24 +35,39 @@ needs! {
 }
 
 needs! {
-    fn agent_fetch(url: &str) needs Net -> String {
-        // Demo stub: real impl would use the audited HTTP stack.
-        format!("<fetched {url}>")
+    fn agent_fetch(host: &str) needs Net fails [std::io::Error] -> String {
+        // Real Net use: resolve via std::net (a full impl would
+        // connect with the audited HTTP stack from here).
+        use std::net::ToSocketAddrs;
+        let addrs: Vec<String> = (host, 80)
+            .to_socket_addrs()?
+            .map(|a| a.to_string())
+            .collect();
+        Ok(format!("<resolved {host}: {}>", addrs.join(", ")))
     }
 }
 
 needs! {
-    fn agent_run(cmd: &str) needs Exec -> String {
-        format!("<ran {cmd}>")
+    fn agent_run(cmd: &str) needs Exec fails [std::io::Error] -> String {
+        // Real Exec use: spawn the command, capture stdout.
+        let out = std::process::Command::new(cmd).output()?;
+        Ok(format!(
+            "<ran {cmd}: {}>",
+            String::from_utf8_lossy(&out.stdout).trim()
+        ))
     }
 }
 
 /// Destructive: needs Fs AND consumes a one-shot confirmation.
 fn agent_delete(path: &str, _fs: Fs, confirm: Confirm) -> String {
     confirm.spend(); // one approval = one deletion, token cannot replay
-    format!("<deleted {path}>")
+    match std::fs::remove_file(path) {
+        Ok(()) => format!("<deleted {path}>"),
+        Err(e) => format!("<delete {path} failed: {e}>"),
+    }
 }
 
+// typedcaps: allow Env
 fn main() {
     let mut audit = Audit::default();
     // Deny-by-default: this agent may read files, nothing else.
@@ -77,8 +92,25 @@ fn main() {
             audit.log(format!("DENY {cap}: not in policy, no token minted"));
         }
     }
-    // (agent_fetch / agent_run are unreachable here without tokens —
-    //  that is the point; see compile_fail/missing_fs.)
+    // (agent_fetch / agent_run are unreachable in that session
+    //  without tokens — that is the point. A second session whose
+    //  policy permits Net/Exec gets real call sites behind minted
+    //  tokens, so both layers have something to check:)
+    let policy2 = Policy {
+        allowed: ["Net", "Exec"].into_iter().collect(),
+    };
+    if policy2.permits("Net") {
+        audit.log("grant Net to agent session".into());
+        let msg = provide!(net: Net => agent_fetch("localhost", net)) // typedcaps: allow-mint
+            .unwrap_or_else(|e| format!("<{e}>"));
+        audit.log(format!("agent fetch: {msg}"));
+    }
+    if policy2.permits("Exec") {
+        audit.log("grant Exec to agent session".into());
+        let msg = provide!(exec: Exec => agent_run("echo", exec)) // typedcaps: allow-mint
+            .unwrap_or_else(|e| format!("<{e}>"));
+        audit.log(format!("agent run: {msg}"));
+    }
 
     // Destructive op: policy + explicit user confirmation, one-shot.
     audit.log("user confirmed delete of /tmp/scratch".into());

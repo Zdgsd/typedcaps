@@ -12,7 +12,11 @@
 //! above a function. `provide!` / `Confirm::grant` /
 //! `Root::ambient` mint sites warn unless marked
 //! `// typedcaps: allow-mint` (same or preceding line);
-//! `--strict-mint` makes them errors. `--seatbelt` is
+//! Declared-but-unexercised caps warn: a `needs Net` whose body
+//! never touches Net (directly or via a callee) is enforced by
+//! neither layer if it also has no caller — the declaration is
+//! illustrative until a real body or call site lands.
+//! `--strict-mint` makes mint sites errors. `--seatbelt` is
 //! `--strict-mint` plus `--require-forbid-unsafe` (some scanned
 //! crate root must carry `#![forbid(unsafe_code)]`). `--json`
 //! emits machine-readable diagnostics for CI.
@@ -1261,6 +1265,34 @@ fn main() -> ExitCode {
                         f.name
                     ),
                     error: true,
+                });
+            }
+        }
+        // Declared-but-unexercised: cap asserted, body never uses
+        // it (directly or through a callee). With no caller either,
+        // neither layer notices if the declaration is dropped.
+        let mut exercised: BTreeSet<String> = direct.keys().cloned().collect();
+        for &callee in &edges[idx] {
+            exercised.extend(required[callee].iter().cloned());
+        }
+        for cap in &f.declared {
+            // Strict-mode bodies exercise caps through ctx tokens
+            // (`ctx.cap()`, `Needs<Fs<..>>`, bound `fs.read_..`),
+            // not direct std paths — that counts as exercised.
+            let via_token = word_present(&f.body, cap)
+                || f.body.contains(".cap()")
+                || f.body.contains(&format!("{}.", cap.to_lowercase()));
+            if !exercised.contains(cap) && !via_token && !f.allowed.contains(cap) {
+                diags.push(Diag {
+                    file: f.file.clone(),
+                    line: f.line,
+                    msg: format!(
+                        "fn `{}` declares `needs {cap}` but never exercises {cap} \
+                         (no direct use, no callee requires it) — declaration is \
+                         illustrative until a real body or call site lands",
+                        f.name
+                    ),
+                    error: false,
                 });
             }
         }
