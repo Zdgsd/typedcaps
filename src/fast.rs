@@ -3612,6 +3612,50 @@ pub fn memchr2(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {
     None
 }
 
+/// First index >= `from` where `haystack[i]` is `a`, `b`, or
+/// `c`. SIMD16 where compiled in, SWAR elsewhere (the AVX2
+/// Teddy/set scans cover the x86_64 hot paths).
+pub(crate) fn memchr3(a: u8, b: u8, c: u8, haystack: &[u8], from: usize) -> Option<usize> {
+    #[cfg(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    {
+        if haystack.len().saturating_sub(from) >= 16 {
+            return simd16::memchr3(a, b, c, haystack, from);
+        }
+    }
+    if from >= haystack.len() {
+        return None;
+    }
+    let hay = &haystack[from..];
+    let (ba, bb, bc) = (
+        u64::from_ne_bytes([a; 8]),
+        u64::from_ne_bytes([b; 8]),
+        u64::from_ne_bytes([c; 8]),
+    );
+    let eq_mask = |chunk: u64, bcst: u64| {
+        let x = chunk ^ bcst;
+        x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+    };
+    let mut i = 0usize;
+    while i + 8 <= hay.len() {
+        let chunk = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
+        let found = eq_mask(chunk, ba) | eq_mask(chunk, bb) | eq_mask(chunk, bc);
+        if found != 0 {
+            return Some(from + i + (found.trailing_zeros() >> 3) as usize);
+        }
+        i += 8;
+    }
+    while i < hay.len() {
+        if hay[i] == a || hay[i] == b || hay[i] == c {
+            return Some(from + i);
+        }
+        i += 1;
+    }
+    None
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn memchr2_avx2(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {

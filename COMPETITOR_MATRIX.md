@@ -531,3 +531,83 @@ prefilter to exploit. fancy-regex still supports unbounded
 lookbehind, forward/self backreferences, and backreferences
 inside lookaround, which fast::Regex does not; shared
 subset only.
+
+## Round 16: SIMD16 prefilters, flat bytecode, generalized anchoring
+
+The shapes where the engine was weakest were WASM/ARM (all
+SIMD was AVX2-only, so prefilters fell back to scalar byte
+loops) and backreference patterns whose required literal sits
+at an unbounded offset (`(\w+) \1` attempted at every word
+byte, allocating per attempt). Three changes:
+
+- **16-byte SIMD kernels** (`src/fast_simd.rs`): memchr family,
+  pair/triple, first-byte-set and Teddy scans ported to wasm
+  `simd128` and aarch64 NEON, mirroring the AVX2 paths.
+  Compile-time activation: wasm builds need
+  `-C target-feature=+simd128` (ship a scalar build alongside,
+  select with a `WebAssembly.validate` probe); NEON is
+  baseline on aarch64. NEON is compile-checked
+  (aarch64-apple-darwin / linux-android), not yet run on
+  hardware. Scalar fallbacks stream (SWAR literal spans;
+  memchr-family jumps for first-byte sets of 1–3 bytes)
+  instead of restarting a substring search per occurrence.
+- **Flat bytecode backtracker**: backreference patterns
+  compile once to instructions executed with an explicit
+  backtrack stack and reused scratch — zero allocation per
+  anchored attempt after warm-up, no `dyn FnMut`
+  continuations. Identical spans/counts asserted against
+  per-start brute force over generated haystacks.
+- **Generalized required-literal anchoring / Seek**: candidate
+  generation for backreference patterns anchors on required
+  literal occurrences (including unbounded-offset literals)
+  instead of attempting at every first-set byte.
+
+Native, deterministic 10MiB log, count, identical spans
+asserted vs fancy-regex 0.22, min ms
+(`cargo run --release -p typedcaps-bench --bin bench_tier01`):
+
+| pattern | count | round 16 | fancy-regex | verdict |
+|---|---|---|---|---|
+| `(\w+) \1` | 90726 | **34.4** | 1277.0 | WIN 37x |
+| `ERROR\|WARN` | 5663 | **0.88** | 1.86 | WIN |
+| `worker` | 80679 | **0.76** | 2.82 | WIN |
+| `(?<=status=)\d+` | 80678 | **3.83** | 136.9 | WIN |
+| `(\w+) (\w+) \2` | 0 | completes | backtrack-limit error | WIN (fancy does not complete) |
+| `([a-z]+) \1` | 90726 | **29.8** | 918.5 | WIN 31x |
+| `(\w+) .*timeout \1` | 10048 | **101.3** | 6142.4 | WIN 61x |
+
+Before/after on the round-15 extended log (10MB, 76,419
+lines), count, identical counts asserted; shared VM heavily
+contended, min ms over 7 rounds. Native x86_64:
+`(\w+) \1` 649.9 → **27.3**, `(\w{2,4}) \1` 572.8 → **21.7**,
+`(\w+)=(\w+) \1` 824.5 → **161.5**, `(\w+) (\w+) \1`
+1094.1 → **275.7**, `.*repeat=\1` shape 50.2 → **24.8**,
+`(.)\1` 459.5 → **278.8**, `worker` 3.56 → **1.12**,
+`ERROR|WARN` 0.76 → 0.77 (tie, AVX2 already).
+
+WASM in Node/V8, before-scalar → after-scalar / after-simd128,
+JS RegExp on the same corpus, identical counts asserted
+against JS:
+
+| pattern | before | after scalar | after simd128 | JS | verdict |
+|---|---|---|---|---|---|
+| `(\w+) \1` | 1315.4 | **34.2** | **34.3** | 88.2 | WIN 38x, beats JS |
+| `ERROR\|WARN` | 13.2 | 4.9 | **3.9** | 4.4 | WIN simd128 |
+| `ERROR\|WARN\|FATAL` | 16.3 | 10.2 | 6.4 | **5.4** | better, still LOSS vs JS |
+| `worker` | 38.2 | 6.9 | **2.6** | 13.1 | WIN, beats JS |
+| `(?<=status=)\d+` | 12.6 | 9.1 | **6.3** | 33.5 | WIN, beats JS |
+| `(\w+)@\1` | 1.3 | 1.3 | **0.3** | 110.4 | WIN |
+| `status=\d+` | 11.3 | 9.6 | **5.0** | 9.0 | WIN |
+| `\d+` | 35.2 | 34.1 | **26.8** | 65.3 | WIN |
+| `(\w+)=(\w+) \1` | 1580.5 | 201.2 | 202.0 | **133.6** | 7.8x better, still LOSS vs JS |
+| `(ERROR\|WARN\|INFO\|FATAL) .*repeat=\1` | 134.2 | 46.7 | 34.8 | **20.7** | 3.9x better, still LOSS vs JS |
+
+Honest gaps: dense-candidate backtracking shapes still lose
+to a JIT (`(\w+)=(\w+) \1`, `.*repeat=\1` in WASM);
+multi-literal alternation in WASM trails JS even with
+simd128 on this corpus; NEON has no on-hardware numbers yet.
+No capture-extraction API and no Unicode classes were added;
+both remain documented non-goals of the byte-oriented engine
+(capture spans are recorded internally by the backtracker, so
+extraction is an API-design task; Unicode classes would need
+a UTF-8 decoding layer the plan/DFA engines do not have).

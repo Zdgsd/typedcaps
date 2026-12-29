@@ -1484,6 +1484,29 @@ fn class_tables(c: &Class) -> ([u8; 32], [u8; 32]) {
 }
 
 /// First index >= `from` whose byte is in `class`.
+/// The set's bytes when it has 1..=3 members (memchr-family
+/// territory), else `None`.
+fn small_set_bytes(class: &Class) -> Option<([u8; 3], usize)> {
+    let mut out = [0u8; 3];
+    let mut n = 0usize;
+    for (w, &word) in class.iter().enumerate() {
+        let mut word = word;
+        while word != 0 {
+            if n == 3 {
+                return None;
+            }
+            out[n] = (w * 64 + word.trailing_zeros() as usize) as u8;
+            n += 1;
+            word &= word - 1;
+        }
+    }
+    if n == 0 {
+        None
+    } else {
+        Some((out, n))
+    }
+}
+
 fn find_in_set(
     class: &Class,
     tables: &([u8; 32], [u8; 32]),
@@ -1506,6 +1529,17 @@ fn find_in_set(
         if hay.len().saturating_sub(from) >= 16 {
             return find_in_set_16(class, tables, hay, from);
         }
+    }
+    // Small sets go through memchr/memchr2/memchr3 (SWAR/SIMD)
+    // instead of a per-byte class test: literal-alternation
+    // first bytes like {E, W} or {E, W, F} are the common case
+    // on scalar targets.
+    if let Some((small, n)) = small_set_bytes(class) {
+        return match n {
+            1 => super::memchr(small[0], hay, from),
+            2 => super::memchr2(small[0], small[1], hay, from),
+            _ => super::memchr3(small[0], small[1], small[2], hay, from),
+        };
     }
     hay[from.min(hay.len())..]
         .iter()
@@ -1643,6 +1677,23 @@ fn scan_set_candidates<F: FnMut(usize) -> usize>(
             scan_set_candidates_16(first, tables, hay, from, f);
             return;
         }
+    }
+    if small_set_bytes(first).is_some() {
+        // Jump candidate to candidate with memchr-family scans
+        // instead of testing every byte.
+        let mut pos = from;
+        while pos < hay.len() {
+            match find_in_set(first, tables, hay, pos) {
+                Some(cand) => {
+                    pos = f(cand);
+                    if pos > hay.len() {
+                        return;
+                    }
+                }
+                None => return,
+            }
+        }
+        return;
     }
     let mut pos = from;
     while pos < hay.len() {
