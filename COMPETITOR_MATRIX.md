@@ -689,3 +689,47 @@ min ms, same session conditions); dense-candidate
 backreference shapes still trail the JS JIT (round 16);
 NEON still has no on-hardware numbers — the phone race is
 WASM simd128 in a browser, not native NEON.
+
+## Round 18 (2026-12-29): sampled anchor, phone-Chrome losses
+
+Razr Chrome steady-state (round 17) lost `status=\d+`
+5.3 vs JS 4.2, `ERROR|WARN|FATAL` 4.2 vs 3.35,
+`INFO(?! user=alice)` 3.6 vs 3.0, worker tie 4.5 vs 4.3.
+Diagnosis: static rarity tables cannot know `k` occurs only
+inside `worker-` and `F` only inside `INFO` in log text, so
+those scans paid pair compares per block; alternation paid
+Vec-iteration in the pair mask; every race recompiles the
+pattern, and byte-class construction allocated a HashMap.
+Fixes: sampled single-byte anchor (strided sample, <= 2%
+frequency) for literal scans on AVX2/16-byte/SWAR paths,
+explicit 3-pair unroll, stack byte-class table, iterator
+digit runs. Rejected after measuring: any-true group skip
+(horizontal reduction + serial OR fold regressed Node),
+factored pair mask via nested Vecs (regressed alternation),
+Boyer-Moore-Horspool for `status=` (much slower in WASM).
+
+Node/V8 simd128 before/after, same session, min ms,
+identical counts, heavily contended VM (indicative):
+alternation 2.80 -> 2.16, worker 3.93 -> 3.44,
+lookahead 2.76 -> 2.06, status ~4.3 -> ~4.4 (no gain),
+lookbehind/backreference held. Scalar worker improved
+7.19 -> 6.36 min; other scalar patterns noise-level.
+
+Razr Chrome re-race, round-18 site build, simd128,
+4 refresh cycles x cold + 2 warm (72 races), median of
+race medians, identical counts every race:
+
+| pattern | round 17 WASM/JS | round 18 WASM/JS | verdict |
+|---|---|---|---|
+| `ERROR\|WARN\|FATAL` | 4.2 / 3.35 | 3.2 / 2.9 | LOSS, gap narrowed |
+| `worker-\d+` | 4.5 / 4.3 | 4.45 / 4.5 | TIE |
+| `status=\d+` | 5.3 / 4.2 | 5.6 / 4.3 | LOSS, not fixed |
+| `INFO(?! user=alice)` | 3.6 / 3.0 | 3.0 / 3.0 | TIE, was LOSS |
+| `(?<=status=)\d+` | 10.1 / 19.55 | 10.9 / 20.25 | WIN |
+| `(\w+) \1` | 53.7 / 76.1 | 53.6 / 75.65 | WIN |
+
+Cold and warm medians were identical per pattern.
+`status=\d+` remains the open loss: every pattern byte is
+common in log text (rarest 3.1%), so no rare anchor exists
+and the pair scan plus 109k verify/tail steps trails
+Irregexp on phone silicon while winning in Node.

@@ -176,3 +176,15 @@ min ms over 15 interleaved rounds, contended VM:
 Scalar WASM still loses several patterns to JS; steady-state
 phone re-race of the new build still owed. Full tables and
 caveats: COMPETITOR_MATRIX.md round 17.
+
+## Update 2026-12-29 (round 18): sampled anchor, phone re-race
+
+Sampled single-byte literal anchor, 3-pair alternation
+unroll, HashMap-free compile. Razr Chrome, 72 races
+(4 refresh x cold+2 warm), median of medians, identical
+counts: alternation 3.2 vs JS 2.9 LOSS (was 4.2 vs 3.35),
+worker 4.45 vs 4.5 TIE, status 5.6 vs 4.3 LOSS (not
+fixed), lookahead 3.0 vs 3.0 TIE (was 3.6 vs 3.0),
+lookbehind 10.9 vs 20.25 WIN, backreference 53.6 vs
+75.65 WIN. Node before/after and rejected approaches:
+COMPETITOR_MATRIX.md round 18.

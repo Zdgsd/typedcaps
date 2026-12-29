@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `fast::Regex` speed (round 18): sampled single-byte
+  anchor for literal scans — when a pattern byte is rare in
+  the actual haystack (strided sample, <= 2%), one compare
+  per block plus verify replaces the pair/triple prefilter
+  (`k` in `worker-`, `F` in `INFO` in log text); explicit
+  3-pair unroll in the alternation pair mask; compile-time
+  byte-class table without a HashMap; iterator digit runs.
+  Node/phone before/after and remaining losses in
+  COMPETITOR_MATRIX.md round 18.
 - `fast::Regex` speed (round 17): two-byte pair-mask
   alternation scan for 3+ literal alternatives (16-byte SIMD
   and SWAR; stray first bytes like the `F` in `INFO` no

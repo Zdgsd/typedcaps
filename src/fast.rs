@@ -264,6 +264,52 @@ pub(crate) fn literal_prefilter(pat: &[u8]) -> (u8, usize) {
     (1, pair)
 }
 
+/// Sampled single-byte anchor: when some pattern byte is rare
+/// in the actual haystack (strided sample, <= 2% of bytes), a
+/// one-compare-per-block scan on that byte plus full verify
+/// beats the pair/triple prefilter's extra shifted compares
+/// per block. Static rarity tables cannot know that `k`
+/// occurs only inside `worker-` or `F` only inside `INFO` in
+/// log text. Sampling only picks the prefilter; a skewed
+/// sample costs speed, never correctness. Returns the anchor
+/// offset within `pat`.
+pub(crate) fn sampled_anchor(data: &[u8], pat: &[u8]) -> Option<usize> {
+    if pat.len() < 3 || data.len() < 8192 {
+        return None;
+    }
+    // Distinct pattern bytes with their first offset.
+    let mut bytes: [(u8, usize); 16] = [(0, 0); 16];
+    let mut nb = 0usize;
+    for (i, &b) in pat.iter().enumerate() {
+        if nb < 16 && !bytes[..nb].iter().any(|&(x, _)| x == b) {
+            bytes[nb] = (b, i);
+            nb += 1;
+        }
+    }
+    let samples = 4096usize.min(data.len());
+    let stride = (data.len() / samples).max(1);
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    let mut taken = 0usize;
+    while i < data.len() && taken < samples {
+        table[data[i] as usize] += 1;
+        i += stride;
+        taken += 1;
+    }
+    let mut counts = [0u32; 16];
+    for (j, &(x, _)) in bytes[..nb].iter().enumerate() {
+        counts[j] = table[x as usize];
+    }
+    let (best, &count) = counts[..nb].iter().enumerate().min_by_key(|(_, c)| *c)?;
+    // <= 2% sampled frequency: candidates stay sparse enough
+    // that verify cost is below the saved compares.
+    if (count as usize) * 50 <= taken {
+        Some(bytes[best].1)
+    } else {
+        None
+    }
+}
+
 /// First index >= `from` where `hay[i]==a && hay[i+1]==b`.
 /// AVX2 shifted-compare where available, memchr+check otherwise.
 pub(crate) fn memchr_pair(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {
@@ -706,6 +752,8 @@ unsafe fn find_literal_spans_avx2(
         let k = pat.len().min(3);
         let off = if pat.len() >= 3 { tri } else { 0 };
         (3u8, off, Teddy::new(&[pat], off, k, true))
+    } else if let Some(off) = sampled_anchor(data, pat) {
+        (0u8, off, None)
     } else {
         let (mode, off) = literal_prefilter(pat);
         (mode, off, None)
@@ -1135,6 +1183,12 @@ impl Teddy16 {
         ptr: *const u8,
         i: usize,
     ) -> simd16::Mask {
+        simd16::mask_of(self.vec_at(tables, ptr, i))
+    }
+
+    /// Vector form of `mask_at`.
+    #[inline]
+    fn vec_at(&self, tables: &[(simd16::V, simd16::V); 3], ptr: *const u8, i: usize) -> simd16::V {
         let mut acc: Option<simd16::V> = None;
         for j in 0..self.k {
             // SAFETY: caller bounds.
@@ -1145,7 +1199,7 @@ impl Teddy16 {
                 Some(a) => simd16::and(a, m),
             });
         }
-        simd16::mask_of(acc.unwrap())
+        acc.unwrap()
     }
 }
 
@@ -1181,6 +1235,9 @@ fn find_literal_spans_16(
         let k = pat.len().min(3);
         let off = if pat.len() >= 3 { tri } else { 0 };
         (3u8, off, Teddy16::new(&[pat], off, k, true))
+    } else if let Some(off) = sampled_anchor(data, pat) {
+        // Rare-in-this-haystack byte: single compare per block.
+        (0u8, off, None)
     } else {
         let (mode, off) = literal_prefilter(pat);
         (mode, off, None)
@@ -1194,13 +1251,13 @@ fn find_literal_spans_16(
     let scan_end = last + off + 1;
     let mut pos = from;
     let mut i = from + off;
-    // Candidate mask for the block at `at`; caller bounds
+    // Candidate vector for the block at `at`; caller bounds
     // `at + 18 <= len` (shifted loads / Teddy k <= 3).
-    let mask_at = |at: usize| -> simd16::Mask {
+    let vec_at = |at: usize| -> simd16::V {
         if mode == 3 {
             match (&teddy, &teddy_tables) {
-                (Some(t), Some(tables)) => t.mask_at(tables, ptr, at),
-                _ => simd16::Mask::EMPTY,
+                (Some(t), Some(tables)) => t.vec_at(tables, ptr, at),
+                _ => simd16::splat(0),
             }
         } else {
             // SAFETY: at+18 <= len per caller.
@@ -1215,16 +1272,16 @@ fn find_literal_spans_16(
                     let z = simd16::load(ptr.add(at + 2));
                     eq = simd16::and(eq, simd16::eq_vec(z, pc));
                 }
-                simd16::mask_of(eq)
+                eq
             }
         }
     };
     while i + 66 <= data.len() && i < scan_end {
         let masks = [
-            mask_at(i),
-            mask_at(i + 16),
-            mask_at(i + 32),
-            mask_at(i + 48),
+            simd16::mask_of(vec_at(i)),
+            simd16::mask_of(vec_at(i + 16)),
+            simd16::mask_of(vec_at(i + 32)),
+            simd16::mask_of(vec_at(i + 48)),
         ];
         if (masks[0] | masks[1] | masks[2] | masks[3]).is_empty() {
             i += 64;
@@ -1250,7 +1307,7 @@ fn find_literal_spans_16(
         i += 64;
     }
     while i + 18 <= data.len() && i < scan_end {
-        let mut mask = mask_at(i);
+        let mut mask = simd16::mask_of(vec_at(i));
         while !mask.is_empty() {
             let bit = mask.pop_first();
             let cand = i + bit - off;
@@ -1357,7 +1414,7 @@ fn find_multi_literal_spans_16(
     } else {
         Vec::new()
     };
-    let mask_at = |at: usize| -> simd16::Mask {
+    let vec_at = |at: usize| -> simd16::V {
         if !pair_splats.is_empty() {
             // SAFETY: caller bounds at+18 <= len (loops below
             // guarantee it via the Teddy bound), covering the
@@ -1365,18 +1422,33 @@ fn find_multi_literal_spans_16(
             unsafe {
                 let chunk = simd16::load(data.as_ptr().add(at));
                 let next = simd16::load(data.as_ptr().add(at + 1));
-                let mut acc: Option<simd16::V> = None;
-                for (pa, pb) in &pair_splats {
-                    let m = simd16::and(simd16::eq_vec(chunk, *pa), simd16::eq_vec(next, *pb));
-                    acc = Some(match acc {
-                        None => m,
-                        Some(a) => simd16::or(a, m),
-                    });
+                if pair_splats.len() == 3 {
+                    // Explicit unroll: Vec iteration here cost
+                    // more than the compares it saved.
+                    let (a0, b0) = pair_splats[0];
+                    let (a1, b1) = pair_splats[1];
+                    let (a2, b2) = pair_splats[2];
+                    simd16::or(
+                        simd16::or(
+                            simd16::and(simd16::eq_vec(chunk, a0), simd16::eq_vec(next, b0)),
+                            simd16::and(simd16::eq_vec(chunk, a1), simd16::eq_vec(next, b1)),
+                        ),
+                        simd16::and(simd16::eq_vec(chunk, a2), simd16::eq_vec(next, b2)),
+                    )
+                } else {
+                    let mut acc: Option<simd16::V> = None;
+                    for (pa, pb) in &pair_splats {
+                        let m = simd16::and(simd16::eq_vec(chunk, *pa), simd16::eq_vec(next, *pb));
+                        acc = Some(match acc {
+                            None => m,
+                            Some(a) => simd16::or(a, m),
+                        });
+                    }
+                    acc.unwrap()
                 }
-                simd16::mask_of(acc.unwrap())
             }
         } else if first_splats.is_empty() {
-            teddy.mask_at(&tables, data.as_ptr(), at)
+            teddy.vec_at(&tables, data.as_ptr(), at)
         } else {
             // SAFETY: caller bounds at+16 <= len (loops below
             // guarantee at+18 via the Teddy bound).
@@ -1389,7 +1461,7 @@ fn find_multi_literal_spans_16(
                     Some(a) => simd16::or(a, m),
                 });
             }
-            simd16::mask_of(acc.unwrap())
+            acc.unwrap()
         }
     };
     let last = data.len() - min_len;
@@ -1418,10 +1490,10 @@ fn find_multi_literal_spans_16(
     };
     while i + 66 <= data.len() && i <= last {
         let masks = [
-            mask_at(i),
-            mask_at(i + 16),
-            mask_at(i + 32),
-            mask_at(i + 48),
+            simd16::mask_of(vec_at(i)),
+            simd16::mask_of(vec_at(i + 16)),
+            simd16::mask_of(vec_at(i + 32)),
+            simd16::mask_of(vec_at(i + 48)),
         ];
         if (masks[0] | masks[1] | masks[2] | masks[3]).is_empty() {
             i += 64;
@@ -1442,7 +1514,7 @@ fn find_multi_literal_spans_16(
         i += 64;
     }
     while i + 18 <= data.len() && i <= last {
-        let mut mask = mask_at(i);
+        let mut mask = simd16::mask_of(vec_at(i));
         while !mask.is_empty() {
             let bit = mask.pop_first();
             let cand = i + bit;
@@ -1497,7 +1569,7 @@ fn count_range_16(
     let scan_end = end + off;
     let mut i = scan_start;
     let ptr = haystack.as_ptr();
-    let mask_at = |at: usize| -> simd16::Mask {
+    let vec_at = |at: usize| -> simd16::V {
         // SAFETY: caller bounds at+18 <= len.
         unsafe {
             let x = simd16::load(ptr.add(at));
@@ -1510,15 +1582,15 @@ fn count_range_16(
                 let z = simd16::load(ptr.add(at + 2));
                 eq = simd16::and(eq, simd16::eq_vec(z, pc));
             }
-            simd16::mask_of(eq)
+            eq
         }
     };
     while i + 66 <= haystack.len() && i < scan_end {
         let masks = [
-            mask_at(i),
-            mask_at(i + 16),
-            mask_at(i + 32),
-            mask_at(i + 48),
+            simd16::mask_of(vec_at(i)),
+            simd16::mask_of(vec_at(i + 16)),
+            simd16::mask_of(vec_at(i + 32)),
+            simd16::mask_of(vec_at(i + 48)),
         ];
         if !(masks[0] | masks[1] | masks[2] | masks[3]).is_empty() {
             for (blk, mut mask) in masks.into_iter().enumerate() {
@@ -1544,7 +1616,7 @@ fn count_range_16(
         i += 64;
     }
     while i + 18 <= haystack.len() && i < scan_end {
-        let mut mask = mask_at(i);
+        let mut mask = simd16::mask_of(vec_at(i));
         while !mask.is_empty() {
             let bit = mask.pop_first();
             let cand = i + bit - off;
@@ -1616,7 +1688,13 @@ fn find_literal_spans_swar(
         return;
     }
     let last = data.len() - pat.len();
-    let (mode, off) = if ci { (0, 0) } else { literal_prefilter(pat) };
+    let (mode, off) = if ci {
+        (0, 0)
+    } else if let Some(off) = sampled_anchor(data, pat) {
+        (0, off)
+    } else {
+        literal_prefilter(pat)
+    };
     let _ = mode;
     let verify = PatVerify::new(pat, ci);
     let anchor = pat[off];

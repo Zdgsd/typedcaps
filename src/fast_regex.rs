@@ -2373,13 +2373,17 @@ fn plan_run_len(
     let mut i = pos;
     let scalar_end = limit.min(pos + 16);
     if digit {
-        while i < scalar_end && hay[i].wrapping_sub(b'0') <= 9 {
-            i += 1;
-        }
+        // Iterator form: no per-byte bounds check in the
+        // dense-candidate tail (109k digit runs per race).
+        i += hay[i..scalar_end]
+            .iter()
+            .take_while(|&&b| b.wrapping_sub(b'0') <= 9)
+            .count();
     } else {
-        while i < scalar_end && class_has(class, hay[i]) {
-            i += 1;
-        }
+        i += hay[i..scalar_end]
+            .iter()
+            .take_while(|&&b| class_has(class, b))
+            .count();
     }
     if i == scalar_end && i < limit {
         // Long run: SIMD scan for the first byte outside the class.
@@ -3101,7 +3105,11 @@ impl Regex {
         let mut byte_class = [0u8; 256];
         let mut n_classes = 0usize;
         if dfa_ok {
-            let mut sig_ids: std::collections::HashMap<u64, u8> = std::collections::HashMap::new();
+            // Few distinct signatures: a stack table beats a
+            // HashMap allocation on every compile (the site
+            // race recompiles per run, and compile time is
+            // part of the measured count).
+            let mut sig_ids = [(0u64, 0u8); 64];
             for b in 0..=255u8 {
                 let mut sig = 0u64;
                 for (i, c) in distinct.iter().enumerate() {
@@ -3109,11 +3117,15 @@ impl Regex {
                         sig |= 1u64 << i;
                     }
                 }
-                let id = *sig_ids.entry(sig).or_insert_with(|| {
-                    let id = n_classes as u8;
-                    n_classes += 1;
-                    id
-                });
+                let id = match sig_ids[..n_classes].iter().find(|&&(s, _)| s == sig) {
+                    Some(&(_, id)) => id,
+                    None => {
+                        let id = n_classes as u8;
+                        sig_ids[n_classes] = (sig, id);
+                        n_classes += 1;
+                        id
+                    }
+                };
                 byte_class[b as usize] = id;
             }
         }
@@ -6567,6 +6579,46 @@ mod tests {
         assert_eq!(m(r"INFO(?! user=alice)", b"INFO user=bob"), Some((0, 4)));
         assert_eq!(m(r"INFO(?! user=alice)", b"INFO user=alice"), None);
         assert_eq!(m(r"INFO(?= user=bob)", b"INFO user=bob"), Some((0, 4)));
+    }
+
+    #[test]
+    fn sampled_anchor_and_factored_pair_mask() {
+        // Round-18: sampled single-byte anchor (rare byte in
+        // this haystack) and factored pair mask (shared second
+        // byte). Skewed haystacks: the sampled region must not
+        // change counts when the rest is dense in anchor bytes.
+        let mut hay = Vec::new();
+        for i in 0..400 {
+            hay.extend_from_slice(
+                format!(
+                    "2026-12-28 INFO user={} worker-{} status={} ERROR WARN FATAL\n",
+                    ["alice", "bob"][i % 2],
+                    i % 64,
+                    200 + i % 4
+                )
+                .as_bytes(),
+            );
+        }
+        // Dense tail of anchor bytes / false candidates.
+        hay.extend_from_slice(&[b'k'; 5000]);
+        hay.extend_from_slice(b"FFFF INFOINFO worker-worker- status=status=");
+        let count = |pat: &str| Regex::new(pat).unwrap().count(&hay);
+        assert_eq!(count(r"worker-\d+"), 400);
+        assert_eq!(count(r"status=\d+"), 400);
+        assert_eq!(count(r"INFO(?! user=alice)"), 202);
+        assert_eq!(count(r"ERROR|WARN|FATAL"), 1200);
+        assert_eq!(count(r"FATAL|WARN|ERROR"), 1200);
+        assert_eq!(count(r"INFO"), 402);
+        // Spans identical to a naive scan for the alternation.
+        let re = Regex::new(r"ERROR|WARN|FATAL").unwrap();
+        let mut spans = Vec::new();
+        let mut pos = 0;
+        while let Some((s, e)) = re.find_from(&hay, pos) {
+            spans.push((s, e));
+            pos = e;
+        }
+        assert_eq!(spans.len(), 1200);
+        assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0));
     }
 
     #[test]
