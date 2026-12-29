@@ -2905,6 +2905,37 @@ fn plan_match(items: &[PlanItem], hay: &[u8], start: usize) -> Result<Option<usi
 
 // ---- Public API --------------------------------------------------------
 
+/// Iterator returned by [`Regex::find_iter`].
+#[derive(Debug, Clone)]
+pub struct FindIter<'r, 'h> {
+    re: &'r Regex,
+    haystack: &'h [u8],
+    pos: usize,
+    done: bool,
+}
+
+impl Iterator for FindIter<'_, '_> {
+    type Item = (usize, usize);
+    fn next(&mut self) -> Option<(usize, usize)> {
+        if self.done || self.pos > self.haystack.len() {
+            return None;
+        }
+        match self.re.find_from(self.haystack, self.pos) {
+            Some((s, e)) => {
+                self.pos = if e > s { e } else { e + 1 };
+                if e == self.haystack.len() && e == s {
+                    self.done = true;
+                }
+                Some((s, e))
+            }
+            None => {
+                self.done = true;
+                None
+            }
+        }
+    }
+}
+
 /// A compiled regular expression. Compile once, search many times.
 #[derive(Debug, Clone)]
 pub struct Regex {
@@ -2944,6 +2975,8 @@ pub struct Regex {
     /// Seek approximation (backreferences -> `.*`), compiled
     /// when no anchor exists.
     seek: Option<Box<Regex>>,
+    /// Number of capture groups (excluding group 0).
+    n_groups: usize,
 }
 
 /// See `Regex::prefix_tail`. `suffix` is the part of the plan
@@ -3194,6 +3227,7 @@ impl Regex {
             bt,
             anchor,
             seek,
+            n_groups,
         })
     }
 
@@ -3289,6 +3323,88 @@ impl Regex {
         self.find_from(haystack, 0)
     }
 
+    /// Number of capture groups in the pattern, excluding the
+    /// whole match (group 0). Capture *extraction* is not yet
+    /// exposed; groups currently serve backreferences.
+    pub fn captures_len(&self) -> usize {
+        self.n_groups + 1
+    }
+
+    /// Iterator over non-overlapping match spans, left to
+    /// right. Empty matches advance by one byte (the empty
+    /// match at end-of-input is yielded once), matching
+    /// `count`'s semantics.
+    pub fn find_iter<'r, 'h>(&'r self, haystack: &'h [u8]) -> FindIter<'r, 'h> {
+        FindIter {
+            re: self,
+            haystack,
+            pos: 0,
+            done: false,
+        }
+    }
+
+    /// Split `haystack` on matches, returning the pieces
+    /// between them (empty pieces included, as in the `regex`
+    /// crate). An empty match splits between bytes.
+    pub fn split<'h>(&self, haystack: &'h [u8]) -> Vec<&'h [u8]> {
+        let mut out = Vec::new();
+        let mut last = 0usize;
+        for (s, e) in self.find_iter(haystack) {
+            out.push(&haystack[last..s]);
+            last = e;
+            if e == s && e < haystack.len() {
+                // Empty match: the byte at `e` starts the next
+                // piece (find_iter already advanced past it
+                // for searching, but it is not consumed).
+                last = e;
+            }
+        }
+        out.push(&haystack[last..]);
+        out
+    }
+
+    /// Replace every match with `replacement`. `$0` / `${0}`
+    /// expand to the whole match and `$$` to a literal `$`;
+    /// any other `$` is literal (capture-group expansion
+    /// arrives with capture extraction).
+    pub fn replace_all(&self, haystack: &[u8], replacement: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(haystack.len());
+        let mut last = 0usize;
+        for (s, e) in self.find_iter(haystack) {
+            out.extend_from_slice(&haystack[last..s]);
+            let mut i = 0usize;
+            while i < replacement.len() {
+                if replacement[i] == b'$' && i + 1 < replacement.len() {
+                    match replacement[i + 1] {
+                        b'$' => {
+                            out.push(b'$');
+                            i += 2;
+                            continue;
+                        }
+                        b'0' => {
+                            out.extend_from_slice(&haystack[s..e]);
+                            i += 2;
+                            continue;
+                        }
+                        b'{' if replacement.get(i + 2) == Some(&b'0')
+                            && replacement.get(i + 3) == Some(&b'}') =>
+                        {
+                            out.extend_from_slice(&haystack[s..e]);
+                            i += 4;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(replacement[i]);
+                i += 1;
+            }
+            last = e;
+        }
+        out.extend_from_slice(&haystack[last..]);
+        out
+    }
+
     /// Number of non-overlapping matches (empty matches advance by
     /// one byte, as in common regex engines).
     pub fn count(&self, haystack: &[u8]) -> u64 {
@@ -3354,7 +3470,19 @@ impl Regex {
             return super::count_substring(haystack, lit);
         }
         let mut vm = Vm::new(&self.prog, &self.looks);
-        let mut dfa = self.make_dfa();
+        // Lazy DFA: prefix-tail (`status=\d+`, `INFO(?!…)`) and
+        // required-literal+plan (`(?<=status=)\d+`) candidates are
+        // resolved by the tail/plan interpreter and never touch
+        // the DFA, but `Dfa::new` (16 closures + HashMap interning)
+        // was paid on every `count()` call — the whole compile+
+        // count race shape. The DFA is an optimization only:
+        // anchored attempts fall back to Pike without it.
+        let mut dfa =
+            if self.prefix_tail.is_some() || (self.plan.is_some() && self.required_candidate()) {
+                None
+            } else {
+                self.make_dfa()
+            };
         if !self.anchored && self.prefix.len() >= 2 {
             // Single candidate pass (no per-match search restart).
             // Whole-buffer literal spans when the prefix cannot
@@ -3762,7 +3890,14 @@ impl Regex {
         let mut vm = Vm::new(&self.prog, &self.looks);
         // DFA setup is amortized over a long scan / many candidates;
         // for short haystacks the Pike VM fast paths are cheaper.
-        let mut dfa = if haystack.len().saturating_sub(from) > 8192 {
+        // Alternation / exact-literal / prefix-tail / required+plan
+        // searches never reach the DFA either (see `count`).
+        let mut dfa = if haystack.len().saturating_sub(from) > 8192
+            && self.alt_literals.is_empty()
+            && self.exact_literal().is_none()
+            && self.prefix_tail.is_none()
+            && !(self.plan.is_some() && self.required_candidate())
+        {
             self.make_dfa()
         } else {
             None
@@ -6982,6 +7117,44 @@ mod tests {
                     "count mismatch pat={pat} hay={hay:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn iter_split_replace_api() {
+        let re = Regex::new(r"\d+").unwrap();
+        assert_eq!(re.captures_len(), 1);
+        assert_eq!(Regex::new(r"(\w+) (\w+)").unwrap().captures_len(), 3);
+        assert_eq!(
+            re.find_iter(b"a12 b3 cd456").collect::<Vec<_>>(),
+            vec![(1, 3), (5, 6), (9, 12)]
+        );
+        assert_eq!(re.find_iter(b"a12").count() as u64, re.count(b"a12"));
+        // Empty matches: yielded per byte plus once at end.
+        let empty = Regex::new(r"x*").unwrap();
+        assert_eq!(
+            empty.find_iter(b"ab").collect::<Vec<_>>(),
+            vec![(0, 0), (1, 1), (2, 2)]
+        );
+        assert_eq!(empty.count(b"ab"), 3);
+        let comma = Regex::new(r",").unwrap();
+        assert_eq!(comma.split(b"a,b,"), vec![&b"a"[..], &b"b"[..], &b""[..]]);
+        assert_eq!(re.split(b"a12b3c"), vec![&b"a"[..], &b"b"[..], &b"c"[..]]);
+        assert_eq!(re.replace_all(b"a12b3", b"[$0]"), b"a[12]b[3]".to_vec());
+        assert_eq!(re.replace_all(b"a12", b"$$${0}"), b"a$12".to_vec());
+        assert_eq!(empty.replace_all(b"ab", b"-"), b"-a-b-".to_vec());
+        // Factored pair mask (shared second byte) on a large
+        // haystack, all sharing positions.
+        let mut hay = Vec::new();
+        for _ in 0..400 {
+            hay.extend_from_slice(b"INFO ERROR WARN FATAL DEBUG\n");
+        }
+        for pat in [
+            r"ERROR|WARN|FATAL",
+            r"WARN|FATAL|ERROR",
+            r"WARN|ERROR|FATAL",
+        ] {
+            assert_eq!(Regex::new(pat).unwrap().count(&hay), 1200, "{pat}");
         }
     }
 }

@@ -188,3 +188,16 @@ fixed), lookahead 3.0 vs 3.0 TIE (was 3.6 vs 3.0),
 lookbehind 10.9 vs 20.25 WIN, backreference 53.6 vs
 75.65 WIN. Node before/after and rejected approaches:
 COMPETITOR_MATRIX.md round 18.
+
+## Update 2026-12-29 (round 19): lazy DFA
+
+`count`/`find_from` no longer build the lazy DFA on
+prefix-tail or required-literal+plan paths that never use
+it. Node simd128 interleaved A/B, identical counts:
+`status=\d+` 4.50 -> 4.44, `(?<=status=)\d+` 9.55 ->
+8.84, `worker-\d+` 3.48 -> 3.42, `INFO(?! user=alice)`
+2.10 -> 2.08 (min ms, contended VM). Factored
+alternation pair mask measured ~4x slower and was
+reverted. Phone re-race owed (not run); round-18 phone
+losses (alternation, status) stand. Details:
+COMPETITOR_MATRIX.md round 19.

@@ -14,9 +14,11 @@ runtime cost, rustc soundness underneath.
 typedcaps = "0.1"
 ```
 
-**Status:** v0.1.2 published on crates.io (2026-12-28), CI green
-(stable + MSRV 1.70 + fmt/clippy + docs), MIT, zero dependencies.
-Docs live at https://docs.rs/typedcaps.
+**Status:** v0.1.6 published on crates.io, CI green
+(stable + MSRV 1.78 + fmt/clippy + docs), MIT, zero dependencies.
+Docs live at https://docs.rs/typedcaps. `main` may be ahead of the
+published crate; benchmark rounds after 0.1.6 are unreleased until
+the next publish.
 
 ## One crate, not two versions
 
@@ -28,6 +30,19 @@ edition", no feature flag to enable, and no second package:
 - **`typedcaps::fast` module** — optional-to-call fast helpers
   (streaming substring search, AVX2/SWAR memchr, buffer-reuse JSON,
   parallel tree walk, fast hash) in the same crate, always included.
+- **`typedcaps::fast::Regex`** — byte-oriented regex engine with
+  lookahead, bounded lookbehind, and backreferences, SIMD
+  prefilters (AVX2 / wasm simd128 / NEON), and a linear-time
+  DFA/Pike core for non-backreference patterns:
+  `find` / `find_iter` / `count` / `split` / `replace_all`.
+  Capture extraction and Unicode classes are not yet exposed
+  (see COMPETITOR_MATRIX.md for honest per-pattern wins/losses
+  vs JS RegExp, `regex`, `fancy-regex`, and ripgrep).
+- **`typedcaps::search` + `tgrep`** — line-oriented search engine
+  and grep-style binary (case-insensitive, POSIX classes) built
+  on the same prefilters. Note the two engines differ today:
+  `fast::Regex` anchors are text anchors and it has
+  lookaround/backrefs; `search` is line-oriented with `-i`.
 
 Existing Rust programs run unchanged; adopt guarantees
 function-by-function. Helpers you never call are removed by the

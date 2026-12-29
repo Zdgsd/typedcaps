@@ -733,3 +733,56 @@ Cold and warm medians were identical per pattern.
 common in log text (rarest 3.1%), so no rare anchor exists
 and the pair scan plus 109k verify/tail steps trails
 Irregexp on phone silicon while winning in Node.
+
+## Round 19 (2026-12-29): lazy DFA, API surface, factored mask rejected
+
+Diagnosis for the remaining phone losses (`status=\d+`,
+`ERROR|WARN|FATAL`): the scan kernels were not the whole
+story. `Regex::count` built a lazy DFA (`Dfa::new`: 16
+assertion-context closures + HashMap state interning) on
+every call, including prefix-tail shapes (`status=\d+`,
+`worker-\d+`, `INFO(?! user=alice)`) and required-literal+
+plan shapes (`(?<=status=)\d+`) whose candidates are
+resolved by the tail/plan interpreter and never touch the
+DFA. The race shape is compile+count per run, so setup
+cost is part of the measured time. Fix: skip DFA
+construction on those paths in `count` and `find_from`
+(the DFA is an optimization only; anchored attempts fall
+back to Pike, identical spans/counts asserted).
+
+Node/V8 simd128, site 10MB log, identical counts vs JS
+RegExp, interleaved A/B in one process, min ms over 21
+rounds, heavily contended VM (indicative):
+
+| pattern | round 18 | round 19 | JS | verdict |
+|---|---|---|---|---|
+| `ERROR\|WARN\|FATAL` | 2.01 | 2.01 (unchanged path) | 5.17 | WIN Node; phone LOSS stands |
+| `worker-\d+` | 3.48 | 3.42 | 8.00 | WIN |
+| `status=\d+` | 4.50 | 4.44 | 7.52 | WIN Node; phone LOSS stands |
+| `INFO(?! user=alice)` | 2.10 | 2.08 | 4.44 | WIN |
+| `(?<=status=)\d+` | 9.55 | 8.84 | 31.98 | WIN, wider |
+
+Rejected after measuring: factored 3-pair alternation
+mask (`(E&R) | ((W|F)&A)`, 5 compares instead of 6) —
+the explicit form with sharing decided once measured
+~4x slower in Node (2.01 -> 7.94ms min); the branch +
+indexing inside the per-block closure costs more than
+the saved compare. Reverted; alternation scan unchanged.
+
+Phone re-race: owed, not run this round (device reserved
+for other work). Round-18 phone verdicts stand until
+re-measured: alternation and status lose on Razr Chrome,
+worker/lookahead tie, lookbehind/backreference win.
+
+API surface (gap audit vs `regex`/`fancy-regex`/ripgrep/
+Blood): `fast::Regex` gains `find_iter`, `split`,
+`replace_all` (`$0`/`${0}`/`$$` expansion), and
+`captures_len`. Still missing, prioritized: capture
+extraction (groups exist for backreferences; no
+`captures()` yet), inline flags `(?imsx)` + builder,
+engine unification (`fast::Regex` text anchors +
+lookaround/backrefs vs `search` line anchors + `-i` +
+POSIX), Unicode classes, unbounded lookbehind,
+backrefs inside lookaround. README refreshed (it still
+said v0.1.2/MSRV 1.70 and never mentioned the regex
+engine, `search`, or `tgrep`).

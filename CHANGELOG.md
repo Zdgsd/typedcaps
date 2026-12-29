@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `fast::Regex` API + speed (round 19): `find_iter`,
+  `split`, `replace_all` (`$0`/`${0}`/`$$`), and
+  `captures_len`; `count`/`find_from` skip lazy-DFA
+  construction on prefix-tail and required-literal+plan
+  paths that never use it. Factored alternation pair mask
+  measured ~4x slower in Node and was reverted. Phone
+  re-race owed; details in COMPETITOR_MATRIX.md round 19.
 - `fast::Regex` speed (round 18): sampled single-byte
   anchor for literal scans — when a pattern byte is rare in
   the actual haystack (strided sample, <= 2%), one compare

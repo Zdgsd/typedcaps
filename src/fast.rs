@@ -32,7 +32,7 @@ pub mod regex;
 ))]
 #[path = "fast_simd.rs"]
 pub(crate) mod simd16;
-pub use regex::{Regex, RegexError};
+pub use regex::{FindIter, Regex, RegexError};
 
 /// Index of first occurrence of `needle` byte at/after `from`.
 /// AVX2 (runtime-detected, x86_64), wasm simd128 / NEON where
