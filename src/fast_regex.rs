@@ -28,7 +28,10 @@
 //! crate's Teddy multi-literal scan; a required literal prefix (or
 //! a required literal at a bounded offset) locates candidate
 //! starts with memchr-anchored literal search; a rare first-byte
-//! set locates candidates with an AVX2 nibble-table scan. Anchored
+//! set locates candidates with a nibble-table scan. SIMD width
+//! follows the target: AVX2/AVX-512 on x86_64, 16-byte
+//! wasm `simd128` / aarch64 NEON kernels elsewhere, SWAR
+//! streaming scans as the scalar fallback. Anchored
 //! attempts and general scans run a lazy DFA (subset construction
 //! over priority-ordered thread lists, cached transitions,
 //! assertion context in the transition key), which preserves
@@ -1495,10 +1498,77 @@ fn find_in_set(
             return unsafe { find_in_set_avx2(class, tables, hay, from) };
         }
     }
+    #[cfg(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    {
+        if hay.len().saturating_sub(from) >= 16 {
+            return find_in_set_16(class, tables, hay, from);
+        }
+    }
     hay[from.min(hay.len())..]
         .iter()
         .position(|&b| class_has(class, b))
         .map(|o| from + o)
+}
+
+/// 16-byte twin of `find_in_set_avx2` (wasm simd128 / NEON
+/// nibble-table scan; tables' first 16 entries are the table,
+/// the AVX2 layout duplicates them per lane).
+#[cfg(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+fn find_in_set_16(
+    class: &Class,
+    tables: &([u8; 32], [u8; 32]),
+    hay: &[u8],
+    from: usize,
+) -> Option<usize> {
+    use super::simd16;
+    let lo_t = simd16::load_table(tables.0[..16].try_into().unwrap());
+    let hi_t = simd16::load_table(tables.1[..16].try_into().unwrap());
+    let mut i = from;
+    while i + 64 <= hay.len() {
+        // SAFETY: i+64 <= len; four in-bounds loads.
+        let masks = unsafe {
+            [
+                simd16::nibble_mask(simd16::load(hay.as_ptr().add(i)), lo_t, hi_t),
+                simd16::nibble_mask(simd16::load(hay.as_ptr().add(i + 16)), lo_t, hi_t),
+                simd16::nibble_mask(simd16::load(hay.as_ptr().add(i + 32)), lo_t, hi_t),
+                simd16::nibble_mask(simd16::load(hay.as_ptr().add(i + 48)), lo_t, hi_t),
+            ]
+        };
+        if !(masks[0] | masks[1] | masks[2] | masks[3]).is_empty() {
+            for (blk, mut mask) in masks.into_iter().enumerate() {
+                while !mask.is_empty() {
+                    let bit = mask.pop_first();
+                    // Verify: nibble tables can false-positive.
+                    if class_has(class, hay[i + blk * 16 + bit]) {
+                        return Some(i + blk * 16 + bit);
+                    }
+                }
+            }
+        }
+        i += 64;
+    }
+    while i + 16 <= hay.len() {
+        // SAFETY: i+16 <= len.
+        let mut mask =
+            unsafe { simd16::nibble_mask(simd16::load(hay.as_ptr().add(i)), lo_t, hi_t) };
+        while !mask.is_empty() {
+            let bit = mask.pop_first();
+            if class_has(class, hay[i + bit]) {
+                return Some(i + bit);
+            }
+        }
+        i += 16;
+    }
+    hay[i..]
+        .iter()
+        .position(|&b| class_has(class, b))
+        .map(|o| i + o)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1564,7 +1634,115 @@ fn scan_set_candidates<F: FnMut(usize) -> usize>(
             return;
         }
     }
+    #[cfg(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    {
+        if hay.len().saturating_sub(from) >= 16 {
+            scan_set_candidates_16(first, tables, hay, from, f);
+            return;
+        }
+    }
     let mut pos = from;
+    while pos < hay.len() {
+        if class_has(first, hay[pos]) {
+            pos = f(pos);
+            if pos > hay.len() {
+                return;
+            }
+        } else {
+            pos += 1;
+        }
+    }
+}
+
+/// 16-byte twin of `scan_set_candidates_avx2`.
+#[cfg(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+fn scan_set_candidates_16<F: FnMut(usize) -> usize>(
+    first: &Class,
+    tables: &([u8; 32], [u8; 32]),
+    hay: &[u8],
+    from: usize,
+    f: &mut F,
+) {
+    use super::simd16;
+    let lo_t = simd16::load_table(tables.0[..16].try_into().unwrap());
+    let hi_t = simd16::load_table(tables.1[..16].try_into().unwrap());
+    let mut i = from;
+    let mut resume = from;
+    while i + 64 <= hay.len() {
+        // SAFETY: i+64 <= len.
+        let masks = unsafe {
+            [
+                simd16::nibble_mask(simd16::load(hay.as_ptr().add(i)), lo_t, hi_t),
+                simd16::nibble_mask(simd16::load(hay.as_ptr().add(i + 16)), lo_t, hi_t),
+                simd16::nibble_mask(simd16::load(hay.as_ptr().add(i + 32)), lo_t, hi_t),
+                simd16::nibble_mask(simd16::load(hay.as_ptr().add(i + 48)), lo_t, hi_t),
+            ]
+        };
+        for (blk, mut mask) in masks.into_iter().enumerate() {
+            let base = i + blk * 16;
+            if resume > base {
+                if resume >= base + 16 {
+                    continue;
+                }
+                mask.drop_below(resume - base);
+            }
+            while !mask.is_empty() {
+                let bit = mask.pop_first();
+                let cand = base + bit;
+                if cand < resume {
+                    continue;
+                }
+                if class_has(first, hay[cand]) {
+                    resume = f(cand);
+                    if resume > hay.len() {
+                        return;
+                    }
+                    if resume > base && resume < base + 16 {
+                        mask.drop_below(resume - base);
+                    }
+                }
+            }
+        }
+        i += 64;
+        if i < resume {
+            i = resume;
+        }
+    }
+    while i + 16 <= hay.len() {
+        // SAFETY: i+16 <= len.
+        let mut mask =
+            unsafe { simd16::nibble_mask(simd16::load(hay.as_ptr().add(i)), lo_t, hi_t) };
+        while !mask.is_empty() {
+            let bit = mask.pop_first();
+            let cand = i + bit;
+            if cand < resume {
+                continue;
+            }
+            if class_has(first, hay[cand]) {
+                resume = f(cand);
+                if resume > hay.len() {
+                    return;
+                }
+                if resume >= i + 16 {
+                    break;
+                }
+                if resume > i {
+                    mask.drop_below(resume - i);
+                }
+            }
+        }
+        i += 16;
+        if i < resume {
+            i = resume;
+        }
+    }
+    let mut pos = resume.max(i);
     while pos < hay.len() {
         if class_has(first, hay[pos]) {
             pos = f(pos);
@@ -2684,14 +2862,17 @@ pub struct Regex {
     plan: Option<Vec<PlanItem>>,
     /// Compiled lookaround sub-regexes, indexed by `Inst::Look`.
     looks: Vec<Regex>,
-    /// Present iff the pattern contains a backreference: the
-    /// AST for the bounded backtracking matcher. When set, the
+    /// Present iff the pattern contains a backreference: flat
+    /// bytecode for the bounded backtracking VM. When set, the
     /// plan/DFA/alt-literal paths are disabled and anchored
-    /// attempts run the backtracker (prefilters still apply).
-    bt_ast: Option<Ast>,
-    /// Number of capturing groups (max index), for sizing the
-    /// backtracker's capture slots.
-    n_groups: usize,
+    /// attempts run the VM (prefilters still apply).
+    bt: Option<BtProg>,
+    /// Required-literal anchor for candidate generation at
+    /// unbounded offset (backreference patterns only).
+    anchor: Option<Anchor>,
+    /// Seek approximation (backreferences -> `.*`), compiled
+    /// when no anchor exists.
+    seek: Option<Box<Regex>>,
 }
 
 impl Regex {
@@ -2817,6 +2998,31 @@ impl Regex {
             }
         }
         let has_assert = prog.iter().any(|i| matches!(i, Inst::Assert(..)));
+        let (bt, anchor, seek) = if has_backref {
+            let bt = Some(BtProg::compile(&ast, n_groups)?);
+            let anchor = derive_anchor(&ast);
+            let seek = if anchor.is_none() {
+                // Only when the approximation's own search is
+                // prefilter-accelerated; otherwise attempting at
+                // every first-set position is cheaper than Seek
+                // rounds (`(.)\1` approximates to `(.) .*?`).
+                Regex::from_ast(seek_approx(&ast)).ok().and_then(|approx| {
+                    if !approx.required.is_empty()
+                        || approx.prefix.len() >= 2
+                        || approx.first_candidate
+                    {
+                        Some(Box::new(approx))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            (bt, anchor, seek)
+        } else {
+            (None, None, None)
+        };
         let first_candidate = match &first {
             Some(c) => {
                 let mut bits = 0u32;
@@ -2850,8 +3056,9 @@ impl Regex {
             first_candidate,
             plan: if has_backref { None } else { build_plan(&ast) },
             looks: compiler.looks,
-            bt_ast: if has_backref { Some(ast) } else { None },
-            n_groups,
+            bt,
+            anchor,
+            seek,
         })
     }
 
@@ -2884,8 +3091,10 @@ impl Regex {
     /// at 2 in `ab`). Pike simulation without Match truncation,
     /// so lower-priority threads keep going past an early Match.
     fn matches_ending_at(&self, hay: &[u8], start: usize, target: usize) -> bool {
-        if self.bt_ast.is_some() {
-            return self.bt_anchored(hay, start, Some(target)).is_some();
+        if self.bt.is_some() {
+            return self
+                .bt_anchored(hay, start, Some(target), &mut BtScratch::new())
+                .is_some();
         }
         if let Some(plan) = &self.plan {
             match plan_match(plan, hay, start) {
@@ -2919,8 +3128,10 @@ impl Regex {
         if pos > hay.len() {
             return false;
         }
-        if self.bt_ast.is_some() {
-            return self.bt_anchored(hay, pos, None).is_some();
+        if self.bt.is_some() {
+            return self
+                .bt_anchored(hay, pos, None, &mut BtScratch::new())
+                .is_some();
         }
         if let Some(plan) = &self.plan {
             if let Ok(done) = plan_match(plan, hay, pos) {
@@ -2992,6 +3203,20 @@ impl Regex {
                 }
             }
             return n;
+        }
+        // Exact-literal pattern (`worker`): span count directly,
+        // no anchored plan attempt per occurrence.
+        if let Some(lit) = self.exact_literal() {
+            let mut n = 0u64;
+            if super::for_each_literal_span(haystack, lit, false, false, &mut |_, _| {
+                n += 1;
+                true
+            })
+            .is_some()
+            {
+                return n;
+            }
+            return super::count_substring(haystack, lit);
         }
         let mut vm = Vm::new(&self.prog, &self.looks);
         let mut dfa = self.make_dfa();
@@ -3261,42 +3486,12 @@ impl Regex {
                 return n;
             }
         }
-        if self.bt_ast.is_some() && !self.anchored {
+        if self.bt.is_some() && !self.anchored {
             // Backreference count with no literal prefilter path
-            // above: stream first-set candidates in one pass
-            // (or every position when the first set is unknown),
-            // anchored backtracking attempt per candidate.
-            let mut n = 0u64;
-            match (&self.first, &self.first_tables) {
-                (Some(first), Some(tables)) => {
-                    scan_set_candidates(first, tables, haystack, 0, &mut |cand| match self
-                        .bt_anchored(haystack, cand, None)
-                    {
-                        Some(e) => {
-                            n += 1;
-                            if e > cand {
-                                e
-                            } else {
-                                e + 1
-                            }
-                        }
-                        None => cand + 1,
-                    });
-                }
-                _ => {
-                    let mut pos = 0usize;
-                    while pos <= haystack.len() {
-                        match self.bt_anchored(haystack, pos, None) {
-                            Some(e) => {
-                                n += 1;
-                                pos = if e > pos { e } else { e + 1 };
-                            }
-                            None => pos += 1,
-                        }
-                    }
-                }
-            }
-            return n;
+            // above: anchored candidate generation (required-
+            // literal anchor / Seek / first-set scan), one
+            // reused VM scratch for every attempt.
+            return self.bt_search(haystack, 0, false, &mut vm.bt_scratch).0;
         }
         let mut n = 0u64;
         let mut pos = 0usize;
@@ -3331,6 +3526,16 @@ impl Regex {
                     .collect()
             },
         )
+    }
+
+    /// The whole pattern is one literal (plan is a single `Lit`
+    /// equal to the required prefix): searches are literal
+    /// searches, no anchored attempt needed.
+    fn exact_literal(&self) -> Option<&[u8]> {
+        match self.plan.as_deref() {
+            Some([PlanItem::Lit(lit)]) if !lit.is_empty() && lit == &self.prefix => Some(lit),
+            _ => None,
+        }
     }
 
     /// Required literal usable for candidate generation: bounded
@@ -3461,6 +3666,9 @@ impl Regex {
             }
             return best;
         }
+        if let Some(lit) = self.exact_literal() {
+            return super::find_substring(haystack, lit, from).map(|i| (i, i + lit.len()));
+        }
         if self.prefix.len() >= 2 {
             let mut pos = from;
             while let Some(i) = super::find_substring(haystack, &self.prefix, pos) {
@@ -3534,26 +3742,11 @@ impl Regex {
                 return None;
             }
         }
-        if self.bt_ast.is_some() {
+        if self.bt.is_some() {
             // Backreference pattern with no usable literal
-            // prefilter: anchored backtracking attempt at each
-            // first-set candidate (or every position).
-            let mut pos = from;
-            loop {
-                let cand = match (&self.first, &self.first_tables) {
-                    (Some(first), Some(tables)) => find_in_set(first, tables, haystack, pos)?,
-                    _ => {
-                        if pos > haystack.len() {
-                            return None;
-                        }
-                        pos
-                    }
-                };
-                if let Some(e) = self.bt_anchored(haystack, cand, None) {
-                    return Some((cand, e));
-                }
-                pos = cand + 1;
-            }
+            // prefilter above: anchored candidate generation
+            // (required-literal anchor / Seek / first-set scan).
+            return self.bt_search(haystack, from, true, &mut vm.bt_scratch).1;
         }
         // General scan: lazy DFA when available (linear, one cached
         // transition per byte), Pike VM otherwise.
@@ -3588,8 +3781,8 @@ impl Regex {
         vm: &mut Vm<'_>,
         dfa: &mut Option<Dfa<'_>>,
     ) -> Option<usize> {
-        if self.bt_ast.is_some() {
-            return self.bt_anchored(hay, start, None);
+        if self.bt.is_some() {
+            return self.bt_anchored(hay, start, None, &mut vm.bt_scratch);
         }
         if let Some(plan) = &self.plan {
             // Step cap (Err) falls through to DFA/Pike.
@@ -3782,360 +3975,525 @@ impl Regex {
 
 // ---- Bounded backtracking matcher (backreference patterns) --------
 //
-// Leftmost-first backtracking over the AST in continuation
-// style, so alternation/greedy/lazy priority matches the Pike
-// VM semantics. A capture set on a path that later fails is
-// rolled back as the failure unwinds through its frame.
+// The AST is compiled once to flat bytecode (`BtProg`) and run
+// by an explicit-stack VM: no `dyn FnMut` continuations, no
+// recursion, and no allocation per anchored attempt once the
+// caller-owned `BtScratch` (choice stack, trail, capture slots,
+// run-end arena) has warmed up — count/find loops reuse one
+// scratch for every candidate. Capture/counter writes are
+// undone through the trail on backtrack, so priority order
+// (alternation, greedy/lazy) matches the old continuation
+// matcher and the Pike VM exactly.
+//
+// Superinstructions: a class run followed by fixed template
+// text (literal bytes and/or already-captured backreferences)
+// compiles to one `Run` that jumps between template
+// occurrences instead of trying every run length, and
+// `<capture class-run><literal><backref to that capture>`
+// fuses capture+literal+backref check into the same `Run`.
 //
 // Bounds (documented in the module header): a step budget per
-// anchored attempt and a recursion-depth cap. Exceeding either
-// fails the attempt. Single-class repeats (`\w+`, `.*`) are
-// matched as runs — try each length in priority order — so the
-// common shapes do not recurse per byte.
+// anchored attempt and a choice-stack cap. Exceeding either
+// fails the attempt.
 
-/// Capture slots: inline for the common <= 8 groups so an
-/// anchored attempt does not allocate.
-struct Caps {
-    buf: [Option<(usize, usize)>; 8],
-    extra: Vec<Option<(usize, usize)>>,
+/// One bytecode instruction; `next` fields are explicit so the
+/// compiler can patch outs like the NFA compiler.
+#[derive(Debug, Clone)]
+enum BtInst {
+    Class(Class, usize),
+    Lit(Vec<u8>, usize),
+    Assert(Assert, usize),
+    Look(usize, bool, LookKind, usize),
+    /// Capture slot write: slot `2*idx` = start, `2*idx+1` = end.
+    Save(usize, usize),
+    Backref(usize, usize),
+    Split(usize, usize),
+    Jmp(usize),
+    Run(Box<BtRun>, usize),
+    CounterInit(usize, usize),
+    SetRegPos(usize, usize),
+    RepeatHead {
+        reg: usize,
+        min: u32,
+        max: Option<u32>,
+        greedy: bool,
+        body: usize,
+        exit: usize,
+    },
+    IterEnd {
+        reg: usize,
+        iter_reg: usize,
+        head: usize,
+        exit: usize,
+    },
+    Match,
 }
 
-impl Caps {
-    fn new(n: usize) -> Self {
-        Caps {
-            buf: [None; 8],
-            extra: vec![None; n.saturating_sub(8)],
-        }
-    }
-    fn get(&self, idx: usize) -> Option<(usize, usize)> {
-        if idx < 8 {
-            self.buf[idx]
-        } else {
-            self.extra[idx - 8]
-        }
-    }
-    fn set(&mut self, idx: usize, v: Option<(usize, usize)>) {
-        if idx < 8 {
-            self.buf[idx] = v;
-        } else {
-            self.extra[idx - 8] = v;
-        }
-    }
+#[derive(Debug, Clone)]
+enum TemplateSeg {
+    Lit(Vec<u8>),
+    Backref(usize),
 }
 
-struct Bt<'a> {
-    hay: &'a [u8],
-    caps: Caps,
-    steps: u64,
-    limit: u64,
-    depth: usize,
-    /// When set, only a match ending exactly here succeeds
-    /// (lookbehind-style any-path check); failure keeps
-    /// backtracking to other ends.
-    target: Option<usize>,
-    end: usize,
-    /// Lazily compiled lookaround sub-regexes, keyed by AST
-    /// node address (identity only, never dereferenced; the
-    /// AST outlives the attempt).
-    looks: Vec<(usize, Regex)>,
+/// Class-run superinstruction. `template` empty = plain run
+/// (try lengths in priority order). Non-empty = run must end
+/// where the template occurs. `cap` set = the run is captured
+/// into that group and the template (literal bytes only) is
+/// followed by a backreference to it, checked in-instruction.
+#[derive(Debug, Clone)]
+struct BtRun {
+    class: Class,
+    neg_class: Class,
+    neg_tables: ([u8; 32], [u8; 32]),
+    min: u32,
+    max: Option<u32>,
+    greedy: bool,
+    template: Vec<TemplateSeg>,
+    /// Capture group the run itself sets to `(pos, run_end)`
+    /// (a `Save` after the run would wrongly include the
+    /// template bytes in the capture).
+    cap: Option<usize>,
+    /// Template is followed by a backreference to `cap`,
+    /// checked in-instruction after the template.
+    cap_backref: bool,
 }
 
-/// Recursion cap for the backtracker: nested repeats of
-/// multi-byte groups recurse per iteration, so this also caps
-/// iterations of shapes like `(ab)+` per attempt. Single-class
-/// repeats take the run path and are not depth-limited.
-const BT_MAX_DEPTH: usize = 256;
+#[derive(Debug, Clone)]
+struct BtProg {
+    insts: Vec<BtInst>,
+    entry: usize,
+    looks: Vec<Regex>,
+    n_regs: usize,
+    n_slots: usize,
+}
 
-type Cont<'a, 'c> = dyn FnMut(&mut Bt<'a>, usize) -> bool + 'c;
+struct BtCompiler {
+    insts: Vec<BtInst>,
+    looks: Vec<Regex>,
+    n_regs: usize,
+}
 
-impl<'a> Bt<'a> {
-    fn step(&mut self) -> bool {
-        self.steps += 1;
-        self.steps <= self.limit && self.depth <= BT_MAX_DEPTH
+impl BtCompiler {
+    fn emit(&mut self, inst: BtInst) -> usize {
+        self.insts.push(inst);
+        self.insts.len() - 1
     }
 
-    /// Match `ast` at `pos`, then `cont`. True on overall success.
-    fn run(&mut self, ast: &'a Ast, pos: usize, cont: &mut Cont<'a, '_>) -> bool {
-        if !self.step() {
-            return false;
-        }
-        self.depth += 1;
-        let ok = self.run_inner(ast, pos, cont);
-        self.depth -= 1;
-        ok
-    }
-
-    /// Literal template for the items after a class run: single
-    /// bytes plus already-captured backreference text
-    /// (`.* \1=\2` -> `" " + cap1 + "="`). Stops at the first
-    /// item that is not fixed text. The run can only end where
-    /// this template occurs.
-    fn lit_template(&self, rest: &'a [Ast]) -> Vec<u8> {
-        let mut lit: Vec<u8> = Vec::new();
-        for it in rest {
-            match it {
-                Ast::Class(cc) => match class_is_single(cc) {
-                    Some(b) => lit.push(b),
-                    None => break,
-                },
-                Ast::Backref(idx) => match self.caps.get(*idx) {
-                    Some((a, b)) if b > a => lit.extend_from_slice(&self.hay[a..b]),
-                    _ => break,
-                },
-                _ => break,
-            }
-            if lit.len() > 256 {
-                break;
-            }
-        }
-        lit
-    }
-
-    /// Ends in `[pos+lo, pos+run]` where `lit` occurs, in
-    /// priority order (greedy: longest run first).
-    fn lit_ends(&self, lit: &[u8], pos: usize, lo: usize, run: usize, greedy: bool) -> Vec<usize> {
-        let mut ends: Vec<usize> = Vec::new();
-        let mut at = pos + lo;
-        // Bound the search to the run: an occurrence starting
-        // past `pos + run` cannot end this run, and searching
-        // for it would scan arbitrarily far into the haystack.
-        let hay = &self.hay[..(pos + run + lit.len()).min(self.hay.len())];
-        while at <= pos + run {
-            match super::find_substring(hay, lit, at) {
-                Some(i) if i <= pos + run => {
-                    ends.push(i);
-                    at = i + 1;
+    fn patch(&mut self, pc: usize, to: usize) {
+        match &mut self.insts[pc] {
+            BtInst::Class(_, n)
+            | BtInst::Lit(_, n)
+            | BtInst::Assert(_, n)
+            | BtInst::Look(_, _, _, n)
+            | BtInst::Save(_, n)
+            | BtInst::Backref(_, n)
+            | BtInst::Jmp(n)
+            | BtInst::Run(_, n)
+            | BtInst::CounterInit(_, n)
+            | BtInst::SetRegPos(_, n) => *n = to,
+            BtInst::Split(a, b) => {
+                if *a == usize::MAX {
+                    *a = to;
                 }
-                _ => break,
+                if *b == usize::MAX {
+                    *b = to;
+                }
             }
+            BtInst::RepeatHead { exit, .. } | BtInst::IterEnd { exit, .. } => *exit = to,
+            BtInst::Match => {}
         }
-        if greedy {
-            ends.reverse();
-        }
-        ends
     }
 
-    fn class_run(&self, c: &Class, pos: usize, cap: usize) -> usize {
-        let mut run = 0usize;
-        while run < cap && pos + run < self.hay.len() && class_has(c, self.hay[pos + run]) {
-            run += 1;
+    fn patch_outs(&mut self, outs: &[usize], to: usize) {
+        for &pc in outs {
+            self.patch(pc, to);
         }
-        run
     }
 
-    fn run_seq(&mut self, items: &'a [Ast], pos: usize, cont: &mut Cont<'a, '_>) -> bool {
-        match items.split_first() {
-            None => cont(self, pos),
-            Some((first, rest)) => {
-                // `<class run><literal>...` (`.*repeat=\1`,
-                // `\w+ \1` shapes): the run can only end where
-                // the following literal template occurs, so jump
-                // between occurrences (in priority order) instead
-                // of trying every run length. Same when the run
-                // is captured: `(\w+) \1` ends only at a space.
-                // (class, min, max, greedy, capture index)
-                type RunShape<'c> = (&'c Class, u32, Option<u32>, bool, Option<usize>);
-                let run_shape: Option<RunShape<'_>> = match first {
+    /// Compile `ast`; returns (entry pc, out pcs to patch).
+    fn compile(&mut self, ast: &Ast) -> Result<(usize, Vec<usize>), RegexError> {
+        if self.insts.len() > 200_000 {
+            return Err(RegexError {
+                message: "compiled program too large",
+                offset: 0,
+            });
+        }
+        match ast {
+            Ast::Empty => {
+                let pc = self.emit(BtInst::Jmp(usize::MAX));
+                Ok((pc, vec![pc]))
+            }
+            Ast::Class(c) => {
+                let pc = self.emit(BtInst::Class(*c, usize::MAX));
+                Ok((pc, vec![pc]))
+            }
+            Ast::Assert(a) => {
+                let pc = self.emit(BtInst::Assert(*a, usize::MAX));
+                Ok((pc, vec![pc]))
+            }
+            Ast::Look {
+                node,
+                positive,
+                kind,
+            } => {
+                // Inner pattern has no backreference (parser
+                // rule), so this cannot recurse into the VM.
+                let sub = Regex::from_ast((**node).clone())?;
+                let idx = self.looks.len();
+                self.looks.push(sub);
+                let pc = self.emit(BtInst::Look(idx, *positive, *kind, usize::MAX));
+                Ok((pc, vec![pc]))
+            }
+            Ast::Backref(idx) => {
+                let pc = self.emit(BtInst::Backref(*idx, usize::MAX));
+                Ok((pc, vec![pc]))
+            }
+            Ast::Capture { idx, node } => {
+                let (start, outs) = self.compile(node)?;
+                let save_end = self.emit(BtInst::Save(2 * idx + 1, usize::MAX));
+                self.patch_outs(&outs, save_end);
+                let save_start = self.emit(BtInst::Save(2 * idx, start));
+                Ok((save_start, vec![save_end]))
+            }
+            Ast::Alt(alts) => {
+                let mut outs = Vec::new();
+                let mut start = None;
+                let mut prev_split: Option<usize> = None;
+                for (i, alt) in alts.iter().enumerate() {
+                    let (s, o) = self.compile(alt)?;
+                    outs.extend(o);
+                    if i == 0 {
+                        start = Some(s);
+                    }
+                    if let Some(ps) = prev_split {
+                        if i + 1 < alts.len() {
+                            let sp = self.emit(BtInst::Split(s, usize::MAX));
+                            if let BtInst::Split(_, b) = &mut self.insts[ps] {
+                                *b = sp;
+                            }
+                            prev_split = Some(sp);
+                            continue;
+                        } else if let BtInst::Split(_, b) = &mut self.insts[ps] {
+                            *b = s;
+                        }
+                    }
+                    if i + 1 < alts.len() && prev_split.is_none() {
+                        let sp = self.emit(BtInst::Split(s, usize::MAX));
+                        start = Some(sp);
+                        prev_split = Some(sp);
+                    }
+                }
+                Ok((start.unwrap(), outs))
+            }
+            Ast::Concat(items) => self.compile_concat(items),
+            Ast::Repeat {
+                node,
+                min,
+                max,
+                greedy,
+            } => match node.as_ref() {
+                Ast::Class(c) => {
+                    let pc = self.emit(BtInst::Run(
+                        Box::new(make_bt_run(
+                            *c,
+                            *min,
+                            *max,
+                            *greedy,
+                            Vec::new(),
+                            None,
+                            false,
+                        )),
+                        usize::MAX,
+                    ));
+                    Ok((pc, vec![pc]))
+                }
+                _ => {
+                    let reg = self.n_regs;
+                    let iter_reg = self.n_regs + 1;
+                    self.n_regs += 2;
+                    let (body, body_outs) = self.compile(node)?;
+                    let iter_end = self.emit(BtInst::IterEnd {
+                        reg,
+                        iter_reg,
+                        head: usize::MAX,
+                        exit: usize::MAX,
+                    });
+                    self.patch_outs(&body_outs, iter_end);
+                    let set_pos = self.emit(BtInst::SetRegPos(iter_reg, body));
+                    let head = self.emit(BtInst::RepeatHead {
+                        reg,
+                        min: *min,
+                        max: *max,
+                        greedy: *greedy,
+                        body: set_pos,
+                        exit: usize::MAX,
+                    });
+                    if let BtInst::IterEnd { head: h, .. } = &mut self.insts[iter_end] {
+                        *h = head;
+                    }
+                    let init = self.emit(BtInst::CounterInit(reg, head));
+                    Ok((init, vec![head, iter_end]))
+                }
+            },
+        }
+    }
+
+    /// Concat with superinstruction fusion: literal merging,
+    /// class-run + template, and capture-run + literal +
+    /// backref-to-capture.
+    fn compile_concat(&mut self, items: &[Ast]) -> Result<(usize, Vec<usize>), RegexError> {
+        // (class, min, max, greedy, capture index)
+        type RunShape<'c> = (&'c Class, u32, Option<u32>, bool, Option<usize>);
+        fn run_shape(ast: &Ast) -> Option<RunShape<'_>> {
+            match ast {
+                Ast::Repeat {
+                    node,
+                    min,
+                    max,
+                    greedy,
+                } => match node.as_ref() {
+                    Ast::Class(c) => Some((c, *min, *max, *greedy, None)),
+                    _ => None,
+                },
+                Ast::Capture { idx, node } => match node.as_ref() {
                     Ast::Repeat {
                         node,
                         min,
                         max,
                         greedy,
                     } => match node.as_ref() {
-                        Ast::Class(c) => Some((c, *min, *max, *greedy, None)),
-                        _ => None,
-                    },
-                    Ast::Capture { idx, node } => match node.as_ref() {
-                        Ast::Repeat {
-                            node,
-                            min,
-                            max,
-                            greedy,
-                        } => match node.as_ref() {
-                            Ast::Class(c) => Some((c, *min, *max, *greedy, Some(*idx))),
-                            _ => None,
-                        },
+                        Ast::Class(c) => Some((c, *min, *max, *greedy, Some(*idx))),
                         _ => None,
                     },
                     _ => None,
-                };
-                if let Some((c, min, max, greedy, cap_idx)) = run_shape {
-                    let lit = self.lit_template(rest);
-                    if !lit.is_empty() {
-                        let cap = max.map_or(usize::MAX, |m| m as usize);
-                        let run = self.class_run(c, pos, cap);
-                        self.steps += run as u64;
-                        let lo = min as usize;
-                        if run < lo {
-                            return false;
-                        }
-                        for end in self.lit_ends(&lit, pos, lo, run, greedy) {
-                            let saved = cap_idx.map(|idx| {
-                                let old = self.caps.get(idx);
-                                self.caps.set(idx, Some((pos, end)));
-                                (idx, old)
-                            });
-                            if self.run_seq(rest, end, cont) {
-                                return true;
+                },
+                _ => None,
+            }
+        }
+
+        let mut start: Option<usize> = None;
+        let mut outs: Vec<usize> = Vec::new();
+        let mut i = 0usize;
+        while i < items.len() {
+            let (unit_start, unit_outs, consumed) =
+                if let Some((c, min, max, greedy, cap_idx)) = run_shape(&items[i]) {
+                    // Template: following literal bytes and
+                    // backreferences to groups other than the run's
+                    // own capture (fixed text once caps are set).
+                    let mut segs: Vec<TemplateSeg> = Vec::new();
+                    let mut template_len = 0usize;
+                    let mut j = i + 1;
+                    while j < items.len() && template_len <= 256 {
+                        match &items[j] {
+                            Ast::Class(cc) => match class_is_single(cc) {
+                                Some(b) => {
+                                    match segs.last_mut() {
+                                        Some(TemplateSeg::Lit(bytes)) => bytes.push(b),
+                                        _ => segs.push(TemplateSeg::Lit(vec![b])),
+                                    }
+                                    template_len += 1;
+                                    j += 1;
+                                }
+                                None => break,
+                            },
+                            Ast::Backref(idx) if Some(*idx) != cap_idx => {
+                                segs.push(TemplateSeg::Backref(*idx));
+                                j += 1;
                             }
-                            if let Some((idx, old)) = saved {
-                                self.caps.set(idx, old);
-                            }
+                            _ => break,
                         }
-                        return false;
                     }
-                }
-                let mut next = |bt: &mut Bt<'a>, end: usize| bt.run_seq(rest, end, cont);
-                self.run(first, pos, &mut next)
+                    // `<capture run><literal><backref to capture>`:
+                    // fuse the backref check into the Run.
+                    let fused_cap = cap_idx.filter(|cap| {
+                        matches!(segs.as_slice(), [TemplateSeg::Lit(_)])
+                            && matches!(items.get(j), Some(Ast::Backref(idx)) if idx == cap)
+                    });
+                    if let Some(cap) = fused_cap {
+                        let pc = self.emit(BtInst::Run(
+                            Box::new(make_bt_run(*c, min, max, greedy, segs, Some(cap), true)),
+                            usize::MAX,
+                        ));
+                        (pc, vec![pc], j + 1 - i)
+                    } else if !segs.is_empty() {
+                        let pc = self.emit(BtInst::Run(
+                            Box::new(make_bt_run(*c, min, max, greedy, segs, cap_idx, false)),
+                            usize::MAX,
+                        ));
+                        (pc, vec![pc], j - i)
+                    } else {
+                        let pc = self.emit(BtInst::Run(
+                            Box::new(make_bt_run(
+                                *c,
+                                min,
+                                max,
+                                greedy,
+                                Vec::new(),
+                                cap_idx,
+                                false,
+                            )),
+                            usize::MAX,
+                        ));
+                        (pc, vec![pc], 1)
+                    }
+                } else if matches!(&items[i], Ast::Class(c) if class_is_single(c).is_some()) {
+                    // Merge a literal byte run into one Lit.
+                    let mut bytes = Vec::new();
+                    let mut j = i;
+                    while j < items.len() {
+                        match &items[j] {
+                            Ast::Class(c) => match class_is_single(c) {
+                                Some(b) => {
+                                    bytes.push(b);
+                                    j += 1;
+                                }
+                                None => break,
+                            },
+                            _ => break,
+                        }
+                    }
+                    let pc = self.emit(BtInst::Lit(bytes, usize::MAX));
+                    (pc, vec![pc], j - i)
+                } else {
+                    let (s, o) = self.compile(&items[i])?;
+                    (s, o, 1)
+                };
+            if start.is_none() {
+                start = Some(unit_start);
+            } else {
+                self.patch_outs(&outs, unit_start);
+            }
+            outs = unit_outs;
+            i += consumed;
+        }
+        match start {
+            Some(s) => Ok((s, outs)),
+            None => {
+                let pc = self.emit(BtInst::Jmp(usize::MAX));
+                Ok((pc, vec![pc]))
+            }
+        }
+    }
+}
+
+fn make_bt_run(
+    class: Class,
+    min: u32,
+    max: Option<u32>,
+    greedy: bool,
+    template: Vec<TemplateSeg>,
+    cap: Option<usize>,
+    cap_backref: bool,
+) -> BtRun {
+    let neg_class = neg(class);
+    BtRun {
+        neg_tables: class_tables(&neg_class),
+        class,
+        neg_class,
+        min,
+        max,
+        greedy,
+        template,
+        cap,
+        cap_backref,
+    }
+}
+
+impl BtProg {
+    fn compile(ast: &Ast, n_groups: usize) -> Result<BtProg, RegexError> {
+        let mut compiler = BtCompiler {
+            insts: Vec::new(),
+            looks: Vec::new(),
+            n_regs: 0,
+        };
+        let (entry, outs) = compiler.compile(ast)?;
+        let m = compiler.emit(BtInst::Match);
+        compiler.patch_outs(&outs, m);
+        Ok(BtProg {
+            insts: compiler.insts,
+            entry,
+            looks: compiler.looks,
+            n_regs: compiler.n_regs,
+            n_slots: 2 * (n_groups + 1),
+        })
+    }
+}
+
+/// Caller-owned VM scratch, reused across anchored attempts so
+/// the hot candidate loops allocate nothing per attempt after
+/// warm-up (capacities are retained across `clear`).
+struct BtScratch {
+    stack: Vec<BtChoice>,
+    trail: Vec<BtTrail>,
+    slots: Vec<Option<usize>>,
+    regs: Vec<usize>,
+    ends: Vec<usize>,
+    template: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct BtChoice {
+    pc: usize,
+    pos: usize,
+    trail_len: usize,
+    aux1: usize,
+    aux2: usize,
+    aux3: usize,
+    aux4: usize,
+    run_resume: bool,
+}
+
+enum BtTrail {
+    Slot(usize, Option<usize>),
+    Reg(usize, usize),
+}
+
+/// Choice-stack cap per attempt (the old recursion-depth cap's
+/// successor): exceeding it fails the attempt, like the step
+/// budget, rather than growing memory without bound.
+const BT_MAX_CHOICES: usize = 1 << 20;
+
+impl BtScratch {
+    fn new() -> Self {
+        BtScratch {
+            stack: Vec::new(),
+            trail: Vec::new(),
+            slots: Vec::new(),
+            regs: Vec::new(),
+            ends: Vec::new(),
+            template: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self, n_slots: usize, n_regs: usize) {
+        self.stack.clear();
+        self.trail.clear();
+        self.ends.clear();
+        self.slots.clear();
+        self.slots.resize(n_slots, None);
+        self.regs.clear();
+        self.regs.resize(n_regs, 0);
+    }
+
+    fn undo(&mut self, trail_len: usize) {
+        while self.trail.len() > trail_len {
+            match self.trail.pop().unwrap() {
+                BtTrail::Slot(slot, old) => self.slots[slot] = old,
+                BtTrail::Reg(reg, old) => self.regs[reg] = old,
             }
         }
     }
 
-    fn run_inner(&mut self, ast: &'a Ast, pos: usize, cont: &mut Cont<'a, '_>) -> bool {
-        match ast {
-            Ast::Empty => cont(self, pos),
-            Ast::Class(c) => {
-                pos < self.hay.len() && class_has(c, self.hay[pos]) && cont(self, pos + 1)
-            }
-            Ast::Assert(a) => assert_ok_at(*a, self.hay, pos) && cont(self, pos),
-            Ast::Look {
-                node,
-                positive,
-                kind,
-            } => {
-                let key = ast as *const Ast as usize;
-                let idx = match self.looks.iter().position(|(k, _)| *k == key) {
-                    Some(i) => i,
-                    None => match Regex::from_ast((**node).clone()) {
-                        Ok(sub) => {
-                            self.looks.push((key, sub));
-                            self.looks.len() - 1
-                        }
-                        Err(_) => return false,
-                    },
-                };
-                // The sub-regex has no backreference (compile-time
-                // rule), so this cannot recurse into Bt.
-                self.looks[idx].1.look_ok(self.hay, pos, *positive, *kind) && cont(self, pos)
-            }
-            Ast::Concat(items) => self.run_seq(items, pos, cont),
-            Ast::Alt(alts) => {
-                for a in alts {
-                    if self.run(a, pos, cont) {
-                        return true;
-                    }
-                }
-                false
-            }
-            Ast::Capture { idx, node } => {
-                let (idx, saved) = (*idx, self.caps.get(*idx));
-                let mut next = |bt: &mut Bt<'a>, end: usize| {
-                    bt.caps.set(idx, Some((pos, end)));
-                    if cont(bt, end) {
-                        true
-                    } else {
-                        bt.caps.set(idx, saved);
-                        false
-                    }
-                };
-                self.run(node, pos, &mut next)
-            }
-            Ast::Backref(idx) => match self.caps.get(*idx) {
-                // Group did not participate on this path: fail
-                // (PCRE/fancy-regex behaviour).
-                None => false,
-                Some((a, b)) => {
-                    let text = &self.hay[a..b];
-                    self.hay[pos..].starts_with(text) && cont(self, pos + text.len())
-                }
-            },
-            Ast::Repeat {
-                node,
-                min,
-                max,
-                greedy,
-            } => self.repeat(node, *min, *max, *greedy, 0, pos, cont),
-        }
+    fn set_slot(&mut self, slot: usize, value: Option<usize>) {
+        let old = self.slots[slot];
+        self.trail.push(BtTrail::Slot(slot, old));
+        self.slots[slot] = value;
     }
 
-    /// Match `node` repeated, `count` iterations already done,
-    /// at `pos`, then `cont`. Priority: greedy tries another
-    /// iteration first (once `min` is met, exit is the
-    /// fallback); lazy tries exit first.
-    #[allow(clippy::too_many_arguments)]
-    fn repeat(
-        &mut self,
-        node: &'a Ast,
-        min: u32,
-        max: Option<u32>,
-        greedy: bool,
-        count: u32,
-        pos: usize,
-        cont: &mut Cont<'a, '_>,
-    ) -> bool {
-        if !self.step() {
-            return false;
-        }
-        // Single-class run fast path: consume the maximal run,
-        // then try lengths in priority order. No per-byte
-        // recursion, and the continuation sees each candidate
-        // end exactly as backtracking would produce it.
-        if let Ast::Class(c) = node {
-            let cap = max.map_or(usize::MAX, |m| (m - count) as usize);
-            let mut run = 0usize;
-            while run < cap && pos + run < self.hay.len() && class_has(c, self.hay[pos + run]) {
-                run += 1;
-            }
-            self.steps += run as u64;
-            let lo = min.saturating_sub(count) as usize;
-            if run < lo {
-                return false;
-            }
-            if greedy {
-                for k in (lo..=run).rev() {
-                    if cont(self, pos + k) {
-                        return true;
-                    }
-                }
-                false
-            } else {
-                for k in lo..=run {
-                    if cont(self, pos + k) {
-                        return true;
-                    }
-                }
-                false
-            }
-        } else {
-            let can_more = max.map_or(true, |m| count < m);
-            // One more iteration, then re-enter repeat (or exit
-            // on an empty iteration: further iterations would
-            // also be empty, and they can pad the count up to
-            // `min`, e.g. `(a?){2}` on "").
-            macro_rules! try_more {
-                () => {
-                    if can_more {
-                        let mut next = |bt: &mut Bt<'a>, end: usize| {
-                            if end == pos {
-                                cont(bt, end)
-                            } else {
-                                bt.repeat(node, min, max, greedy, count + 1, end, cont)
-                            }
-                        };
-                        self.run(node, pos, &mut next)
-                    } else {
-                        false
-                    }
-                };
-            }
-            if count < min {
-                try_more!()
-            } else if greedy {
-                try_more!() || cont(self, pos)
-            } else {
-                cont(self, pos) || try_more!()
-            }
-        }
+    fn set_reg(&mut self, reg: usize, value: usize) {
+        let old = self.regs[reg];
+        self.trail.push(BtTrail::Reg(reg, old));
+        self.regs[reg] = value;
     }
 }
 
@@ -4143,34 +4501,892 @@ impl Regex {
     /// Anchored backtracking attempt at `start` for
     /// backreference patterns. Step budget per attempt:
     /// `100_000 + 16 * remaining bytes` (see module docs).
-    fn bt_anchored(&self, hay: &[u8], start: usize, target: Option<usize>) -> Option<usize> {
-        let ast = self.bt_ast.as_ref()?;
+    fn bt_anchored(
+        &self,
+        hay: &[u8],
+        start: usize,
+        target: Option<usize>,
+        scratch: &mut BtScratch,
+    ) -> Option<usize> {
+        let prog = self.bt.as_ref()?;
         if start > hay.len() {
             return None;
         }
-        let mut bt = Bt {
-            hay,
-            caps: Caps::new(self.n_groups + 1),
-            steps: 0,
-            limit: 100_000 + 16 * (hay.len() - start) as u64,
-            depth: 0,
-            target,
-            end: start,
-            looks: Vec::new(),
-        };
-        let mut done = |bt: &mut Bt<'_>, pos: usize| {
-            if bt.target.map_or(true, |t| t == pos) {
-                bt.end = pos;
-                true
+        scratch.clear(prog.n_slots, prog.n_regs);
+        let limit = 100_000u64 + 16 * (hay.len() - start) as u64;
+        let mut steps = 0u64;
+        let mut pc = prog.entry;
+        let mut pos = start;
+        // Set when the current pc/pos came from a Run resume
+        // choice: (aux1, aux2) describe the next alternative.
+        let mut resume: Option<(usize, usize, usize, usize)> = None;
+        'vm: loop {
+            steps += 1;
+            if steps > limit || scratch.stack.len() > BT_MAX_CHOICES {
+                return None;
+            }
+            match &prog.insts[pc] {
+                BtInst::Match => {
+                    if target.map_or(true, |t| t == pos) {
+                        return Some(pos);
+                    }
+                }
+                BtInst::Class(c, next) => {
+                    if pos < hay.len() && class_has(c, hay[pos]) {
+                        pos += 1;
+                        pc = *next;
+                        continue 'vm;
+                    }
+                }
+                BtInst::Lit(bytes, next) => {
+                    if hay[pos..].starts_with(bytes) {
+                        pos += bytes.len();
+                        pc = *next;
+                        continue 'vm;
+                    }
+                }
+                BtInst::Assert(a, next) => {
+                    if assert_ok_at(*a, hay, pos) {
+                        pc = *next;
+                        continue 'vm;
+                    }
+                }
+                BtInst::Look(idx, positive, kind, next) => {
+                    if prog.looks[*idx].look_ok(hay, pos, *positive, *kind) {
+                        pc = *next;
+                        continue 'vm;
+                    }
+                }
+                BtInst::Save(slot, next) => {
+                    scratch.set_slot(*slot, Some(pos));
+                    pc = *next;
+                    continue 'vm;
+                }
+                BtInst::Backref(idx, next) => {
+                    // Group did not participate on this path:
+                    // fail (PCRE/fancy-regex behaviour).
+                    if let (Some(a), Some(b)) = (scratch.slots[2 * idx], scratch.slots[2 * idx + 1])
+                    {
+                        let text = &hay[a..b];
+                        steps += text.len() as u64;
+                        if hay[pos..].starts_with(text) {
+                            pos += text.len();
+                            pc = *next;
+                            continue 'vm;
+                        }
+                    }
+                }
+                BtInst::Split(a, b) => {
+                    scratch.stack.push(BtChoice {
+                        pc: *b,
+                        pos,
+                        trail_len: scratch.trail.len(),
+                        aux1: 0,
+                        aux2: 0,
+                        aux3: 0,
+                        aux4: 0,
+                        run_resume: false,
+                    });
+                    pc = *a;
+                    continue 'vm;
+                }
+                BtInst::Jmp(to) => {
+                    pc = *to;
+                    continue 'vm;
+                }
+                BtInst::CounterInit(reg, next) => {
+                    scratch.set_reg(*reg, 0);
+                    pc = *next;
+                    continue 'vm;
+                }
+                BtInst::SetRegPos(reg, next) => {
+                    scratch.set_reg(*reg, pos);
+                    pc = *next;
+                    continue 'vm;
+                }
+                BtInst::RepeatHead {
+                    reg,
+                    min,
+                    max,
+                    greedy,
+                    body,
+                    exit,
+                } => {
+                    let count = scratch.regs[*reg] as u32;
+                    if max.map_or(false, |m| count >= m) {
+                        pc = *exit;
+                    } else if count < *min {
+                        pc = *body;
+                    } else if *greedy {
+                        scratch.stack.push(BtChoice {
+                            pc: *exit,
+                            pos,
+                            trail_len: scratch.trail.len(),
+                            aux1: 0,
+                            aux2: 0,
+                            aux3: 0,
+                            aux4: 0,
+                            run_resume: false,
+                        });
+                        pc = *body;
+                    } else {
+                        scratch.stack.push(BtChoice {
+                            pc: *body,
+                            pos,
+                            trail_len: scratch.trail.len(),
+                            aux1: 0,
+                            aux2: 0,
+                            aux3: 0,
+                            aux4: 0,
+                            run_resume: false,
+                        });
+                        pc = *exit;
+                    }
+                    continue 'vm;
+                }
+                BtInst::IterEnd {
+                    reg,
+                    iter_reg,
+                    head,
+                    exit,
+                } => {
+                    if pos == scratch.regs[*iter_reg] {
+                        // Empty iteration: exit the repeat
+                        // (further iterations would also be
+                        // empty; they pad the count to `min`).
+                        pc = *exit;
+                    } else {
+                        let count = scratch.regs[*reg];
+                        scratch.set_reg(*reg, count + 1);
+                        pc = *head;
+                    }
+                    continue 'vm;
+                }
+                BtInst::Run(run, next) => {
+                    let (next, run) = (*next, run.as_ref());
+                    match self.bt_run(run, next, pc, hay, pos, resume.take(), scratch, &mut steps) {
+                        Some((new_pc, new_pos)) => {
+                            pc = new_pc;
+                            pos = new_pos;
+                            continue 'vm;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            // Backtrack to the most recent choice point.
+            resume = None;
+            loop {
+                let Some(choice) = scratch.stack.pop() else {
+                    return None;
+                };
+                scratch.undo(choice.trail_len);
+                pc = choice.pc;
+                pos = choice.pos;
+                if choice.run_resume {
+                    resume = Some((choice.aux1, choice.aux2, choice.aux3, choice.aux4));
+                }
+                break;
+            }
+        }
+    }
+
+    /// Execute a `Run` superinstruction fresh (`resume` None)
+    /// or resumed at the next alternative. Returns the
+    /// continuation (pc, pos), pushing a resume choice when
+    /// further alternatives remain; `None` = backtrack.
+    #[allow(clippy::too_many_arguments)]
+    fn bt_run(
+        &self,
+        run: &BtRun,
+        next: usize,
+        run_pc: usize,
+        hay: &[u8],
+        pos: usize,
+        resume: Option<(usize, usize, usize, usize)>,
+        scratch: &mut BtScratch,
+        steps: &mut u64,
+    ) -> Option<(usize, usize)> {
+        if run.template.is_empty() {
+            // Plain run: lengths in priority order. Resume
+            // aux1 = next length to try.
+            let first_len = match resume {
+                Some((next_len, _, _, _)) => next_len,
+                None => {
+                    let r = bt_class_run(run, hay, pos);
+                    *steps += r as u64;
+                    if (r as u32) < run.min {
+                        return None;
+                    }
+                    if run.greedy {
+                        r
+                    } else {
+                        run.min as usize
+                    }
+                }
+            };
+            let more = if run.greedy {
+                (first_len as u32) > run.min
             } else {
-                false
+                // Lazy: longer lengths remain while the class
+                // continues (and max allows).
+                let cap = run.max.map_or(usize::MAX, |m| m as usize);
+                first_len < cap
+                    && pos + first_len < hay.len()
+                    && class_has(&run.class, hay[pos + first_len])
+            };
+            if more {
+                scratch.stack.push(BtChoice {
+                    pc: run_pc,
+                    pos,
+                    trail_len: scratch.trail.len(),
+                    aux1: if run.greedy {
+                        first_len - 1
+                    } else {
+                        first_len + 1
+                    },
+                    aux2: 0,
+                    aux3: 0,
+                    aux4: 0,
+                    run_resume: true,
+                });
+            }
+            if let Some(cap) = run.cap {
+                scratch.set_slot(2 * cap, Some(pos));
+                scratch.set_slot(2 * cap + 1, Some(pos + first_len));
+            }
+            return Some((next, pos + first_len));
+        }
+
+        // Template run: ends are template occurrences starting
+        // in [pos+min, pos+run], stored in the scratch arena in
+        // priority order. Resume aux = (arena base, next index).
+        let (base, mut idx, seg_len, template_len) = match resume {
+            Some((base, idx, seg_len, template_len)) => (base, idx, seg_len, template_len),
+            None => {
+                // Materialize the template (backreference
+                // segments read current captures; an unset
+                // capture means the template can never match).
+                scratch.template.clear();
+                for seg in &run.template {
+                    match seg {
+                        TemplateSeg::Lit(bytes) => scratch.template.extend_from_slice(bytes),
+                        TemplateSeg::Backref(idx) => {
+                            match (scratch.slots[2 * idx], scratch.slots[2 * idx + 1]) {
+                                (Some(a), Some(b)) => {
+                                    scratch.template.extend_from_slice(&hay[a..b])
+                                }
+                                _ => return None,
+                            }
+                        }
+                    }
+                }
+                let r = bt_class_run(run, hay, pos);
+                *steps += r as u64;
+                if (r as u32) < run.min {
+                    return None;
+                }
+                let base = scratch.ends.len();
+                let lo = pos + run.min as usize;
+                let hi = pos + r;
+                // Bound the occurrence search to the run, as
+                // the old matcher did: an occurrence starting
+                // past `hi` cannot end this run.
+                if hi - lo <= 64 {
+                    // Small range (the common anchored case):
+                    // direct check beats a substring-search
+                    // restart per attempt.
+                    for end in lo..=hi {
+                        if hay[end..].starts_with(&scratch.template) {
+                            scratch.ends.push(end);
+                        }
+                    }
+                } else {
+                    let bounded = &hay[..(hi + scratch.template.len()).min(hay.len())];
+                    let mut at = lo;
+                    while at <= hi {
+                        match super::find_substring(bounded, &scratch.template, at) {
+                            Some(i) if i <= hi => {
+                                scratch.ends.push(i);
+                                at = i + 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                *steps += (scratch.ends.len() - base) as u64;
+                if run.greedy {
+                    scratch.ends[base..].reverse();
+                }
+                if scratch.ends.len() == base {
+                    return None;
+                }
+                let seg_len = scratch.ends.len() - base;
+                let template_len = scratch.template.len();
+                (base, 0, seg_len, template_len)
             }
         };
-        if bt.run(ast, start, &mut done) {
-            Some(bt.end)
-        } else {
-            None
+        loop {
+            let end = scratch.ends[base + idx];
+            idx += 1;
+            let has_more = idx < seg_len;
+            if run.cap_backref {
+                // Capture is the run text; the backreference
+                // must match right after the literal.
+                let cap = run.cap.unwrap();
+                let text = &hay[pos..end];
+                *steps += text.len() as u64;
+                if hay[end + template_len..].starts_with(text) {
+                    if has_more {
+                        scratch.stack.push(BtChoice {
+                            pc: run_pc,
+                            pos,
+                            trail_len: scratch.trail.len(),
+                            aux1: base,
+                            aux2: idx,
+                            aux3: seg_len,
+                            aux4: template_len,
+                            run_resume: true,
+                        });
+                    }
+                    scratch.set_slot(2 * cap, Some(pos));
+                    scratch.set_slot(2 * cap + 1, Some(end));
+                    return Some((next, end + template_len + text.len()));
+                }
+                if !has_more {
+                    return None;
+                }
+                // else try the next end in-instruction.
+            } else {
+                if has_more {
+                    scratch.stack.push(BtChoice {
+                        pc: run_pc,
+                        pos,
+                        trail_len: scratch.trail.len(),
+                        aux1: base,
+                        aux2: idx,
+                        aux3: seg_len,
+                        aux4: template_len,
+                        run_resume: true,
+                    });
+                }
+                if let Some(cap) = run.cap {
+                    scratch.set_slot(2 * cap, Some(pos));
+                    scratch.set_slot(2 * cap + 1, Some(end));
+                }
+                return Some((next, end + template_len));
+            }
         }
+    }
+}
+
+/// Length of the class run at `pos`, capped by `run.max`.
+/// Scalar for short runs, SIMD negated-class scan once the run
+/// proves long.
+fn bt_class_run(run: &BtRun, hay: &[u8], pos: usize) -> usize {
+    let cap = run.max.map_or(usize::MAX, |m| m as usize);
+    let mut n = 0usize;
+    while n < cap && n < 32 && pos + n < hay.len() && class_has(&run.class, hay[pos + n]) {
+        n += 1;
+    }
+    if n == 32 && n < cap && pos + n < hay.len() {
+        match find_in_set(&run.neg_class, &run.neg_tables, hay, pos + n) {
+            Some(stop) => n = (stop - pos).min(cap),
+            None => n = (hay.len() - pos).min(cap),
+        }
+    }
+    n
+}
+
+// ---- Generalized anchoring for backreference patterns ------------
+//
+// Required-literal anchoring at unbounded offset: when every
+// match contains a literal whose offset from the match start
+// is bounded below (and either bounded above or the prefix
+// before it can only contain a proper subset of bytes), match
+// starts are enumerated from literal occurrences instead of
+// attempting at every first-set byte. For an occurrence at
+// `e`, candidate starts form the interval
+// `[max(e-max_off, barrier+1), e-min_off]` where `barrier` is
+// the last byte before `e` outside the prefix byte set (the
+// consumed prefix cannot cross it). Intervals are processed
+// in ascending start order with a tried-up-to floor, so
+// leftmost-first semantics are exact: candidate generation
+// only needs to be a superset of true starts, in order, and
+// the anchored VM decides each one. This is the shape that
+// fixes `(\w+) \1`: anchor on the required space, candidates
+// are suffix starts of the preceding word.
+//
+// When no such literal exists (prefix can contain any byte,
+// e.g. `(\w+) .*repeat=\1`), a Seek-style fallback runs: the
+// pattern with backreferences replaced by `.*` and lookaround
+// dropped is a regular superset language; its leftmost match
+// bounds where an actual match can start, and candidates in
+// that window are attempted in order, then the search resumes
+// past the approximation's end (fancy-regex's Seek idea).
+
+#[derive(Debug, Clone)]
+struct Anchor {
+    lit: Vec<u8>,
+    min_off: usize,
+    max_off: Option<usize>,
+    /// Bytes that can appear in the consumed prefix.
+    prefix_bytes: Class,
+    /// First-byte filter: a candidate at `cand` for a literal
+    /// occurrence at `e` must satisfy
+    /// `hay[cand + cand_off] == hay[e + lit_off]` (the capture
+    /// run's first byte must equal the backreference's first
+    /// byte). Only derived when the run class excludes the
+    /// literal's first byte, so a candidate's literal
+    /// occurrence is uniquely determined.
+    eq_filter: Option<(usize, usize)>,
+}
+
+/// Union of bytes that can appear in a match of `ast`
+/// (consumed bytes only; lookaround/assertions contribute
+/// nothing, backreferences contribute everything).
+fn ast_byte_union(ast: &Ast, out: &mut Class) {
+    match ast {
+        Ast::Empty | Ast::Assert(_) | Ast::Look { .. } => {}
+        Ast::Class(c) => class_union(out, c),
+        Ast::Backref(_) => *out = [!0; 4],
+        Ast::Concat(items) | Ast::Alt(items) => {
+            for it in items {
+                ast_byte_union(it, out);
+            }
+        }
+        Ast::Capture { node, .. } | Ast::Repeat { node, .. } => ast_byte_union(node, out),
+    }
+}
+
+fn derive_anchor(ast: &Ast) -> Option<Anchor> {
+    let items: &[Ast] = match ast {
+        Ast::Concat(items) => items,
+        Ast::Capture { node, .. } => match node.as_ref() {
+            Ast::Concat(items) => items,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    fn exact_lit(ast: &Ast, out: &mut Vec<u8>) -> bool {
+        match ast {
+            Ast::Class(c) => match class_is_single(c) {
+                Some(b) => {
+                    out.push(b);
+                    true
+                }
+                None => false,
+            },
+            Ast::Concat(items) => {
+                let save = out.len();
+                for it in items {
+                    if !exact_lit(it, out) {
+                        out.truncate(save);
+                        return false;
+                    }
+                }
+                true
+            }
+            Ast::Capture { node, .. } => exact_lit(node, out),
+            Ast::Repeat { node, min, max, .. } if *max == Some(*min) && *min >= 1 => {
+                let mut one = Vec::new();
+                if exact_lit(node, &mut one) {
+                    for _ in 0..*min {
+                        out.extend_from_slice(&one);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            Ast::Empty => true,
+            _ => false,
+        }
+    }
+
+    let mut best: Option<(i64, Anchor)> = None;
+    let mut prefix_union: Class = [0; 4];
+    let mut min_off = 0usize;
+    let mut max_off: Option<usize> = Some(0);
+    let mut i = 0usize;
+    while i < items.len() {
+        // Literal candidate starting at item i: a run of single
+        // bytes, or one exact-literal item.
+        let (lit, consumed) = {
+            let mut bytes = Vec::new();
+            let mut j = i;
+            while j < items.len() {
+                match &items[j] {
+                    Ast::Class(c) => match class_is_single(c) {
+                        Some(b) => {
+                            bytes.push(b);
+                            j += 1;
+                        }
+                        None => break,
+                    },
+                    _ => break,
+                }
+            }
+            if !bytes.is_empty() {
+                (bytes, j - i)
+            } else {
+                let mut bytes = Vec::new();
+                if exact_lit(&items[i], &mut bytes) && bytes.len() >= 2 {
+                    (bytes, 1)
+                } else {
+                    (Vec::new(), 0)
+                }
+            }
+        };
+        if !lit.is_empty() {
+            let union_bits: u32 = prefix_union.iter().map(|w| w.count_ones()).sum();
+            let eligible = max_off.is_some() || union_bits < 256;
+            // A literal at exact offset 0 is the prefix path's
+            // job; anchoring on it gains nothing.
+            let useful = !(min_off == 0 && max_off == Some(0));
+            if eligible && useful {
+                // First-byte filter for
+                // `<fixed?><capture class-run><lit><backref>`.
+                let eq_filter = (|| {
+                    let (cap, class) = match items.get(i.wrapping_sub(1)) {
+                        Some(Ast::Capture { idx, node }) => match node.as_ref() {
+                            Ast::Repeat { node, min, .. } if *min >= 1 => match node.as_ref() {
+                                Ast::Class(c) if !class_has(c, lit[0]) => (*idx, c),
+                                _ => return None,
+                            },
+                            _ => return None,
+                        },
+                        _ => return None,
+                    };
+                    let _ = class;
+                    match items.get(i + consumed) {
+                        Some(Ast::Backref(idx)) if *idx == cap => {}
+                        _ => return None,
+                    }
+                    // Capture start offset from match start must
+                    // be fixed.
+                    let mut fixed = 0usize;
+                    for it in &items[..i - 1] {
+                        let (a, b) = ast_len(it);
+                        if b != Some(a) {
+                            return None;
+                        }
+                        fixed += a;
+                    }
+                    Some((fixed, lit.len()))
+                })();
+                let rarity: i64 = lit
+                    .iter()
+                    .map(|&b| (200 - super::byte_rarity(b)) as i64)
+                    .sum();
+                let score = lit.len() as i64 * 256
+                    + rarity
+                    + if eq_filter.is_some() { 512 } else { 0 }
+                    + if max_off.is_some() { 128 } else { 0 };
+                let anchor = Anchor {
+                    lit,
+                    min_off,
+                    max_off,
+                    prefix_bytes: prefix_union,
+                    eq_filter,
+                };
+                if best.as_ref().map_or(true, |(s, _)| score > *s) {
+                    best = Some((score, anchor));
+                }
+            }
+        }
+        // Advance the prefix past item i.
+        ast_byte_union(&items[i], &mut prefix_union);
+        let (a, b) = ast_len(&items[i]);
+        min_off += a;
+        max_off = match (max_off, b) {
+            (Some(x), Some(y)) => Some(x + y),
+            _ => None,
+        };
+        i += 1;
+    }
+    best.map(|(_, anchor)| anchor)
+}
+
+/// Regular approximation for Seek: backreferences become
+/// `.*` (any bytes), lookaround is dropped. The language is a
+/// superset of the original pattern's.
+fn seek_approx(ast: &Ast) -> Ast {
+    match ast {
+        // Lazy star: same superset language, but the
+        // approximation's leftmost-first match ends as early
+        // as possible, bounding the candidate window. A greedy
+        // star would make `(.)\1` approximate to `(.) .*`
+        // matching to end-of-haystack every round.
+        Ast::Backref(_) => Ast::Repeat {
+            node: Box::new(Ast::Class([!0; 4])),
+            min: 0,
+            max: None,
+            greedy: false,
+        },
+        Ast::Look { .. } => Ast::Empty,
+        Ast::Concat(items) => Ast::Concat(items.iter().map(seek_approx).collect()),
+        Ast::Alt(items) => Ast::Alt(items.iter().map(seek_approx).collect()),
+        Ast::Capture { idx, node } => Ast::Capture {
+            idx: *idx,
+            node: Box::new(seek_approx(node)),
+        },
+        Ast::Repeat {
+            node,
+            min,
+            max,
+            greedy,
+        } => Ast::Repeat {
+            node: Box::new(seek_approx(node)),
+            min: *min,
+            max: *max,
+            greedy: *greedy,
+        },
+        Ast::Empty | Ast::Class(_) | Ast::Assert(_) => ast.clone(),
+    }
+}
+
+impl Regex {
+    /// Backreference search/count with candidate generation:
+    /// required-literal anchoring when available, Seek
+    /// approximation otherwise, first-set scan as last resort.
+    /// `first_only` returns the leftmost match; otherwise
+    /// counts non-overlapping matches from `from`.
+    fn bt_search(
+        &self,
+        hay: &[u8],
+        from: usize,
+        first_only: bool,
+        scratch: &mut BtScratch,
+    ) -> (u64, Option<(usize, usize)>) {
+        if let Some(anchor) = &self.anchor {
+            if !self.first_candidate {
+                return self.anchor_scan(anchor, hay, from, first_only, scratch);
+            }
+        }
+        if let Some(seek) = &self.seek {
+            if !self.first_candidate {
+                return self.seek_scan(seek, hay, from, first_only, scratch);
+            }
+        }
+        // First-set candidate scan (streaming where possible).
+        let mut n = 0u64;
+        let mut found = None;
+        match (&self.first, &self.first_tables) {
+            (Some(first), Some(tables)) if !first_only => {
+                scan_set_candidates(first, tables, hay, from, &mut |cand| match self
+                    .bt_anchored(hay, cand, None, scratch)
+                {
+                    Some(e) => {
+                        n += 1;
+                        if e > cand {
+                            e
+                        } else {
+                            e + 1
+                        }
+                    }
+                    None => cand + 1,
+                });
+            }
+            _ => {
+                let mut pos = from;
+                while pos <= hay.len() {
+                    let cand = match (&self.first, &self.first_tables) {
+                        (Some(first), Some(tables)) => match find_in_set(first, tables, hay, pos) {
+                            Some(c) => c,
+                            None => break,
+                        },
+                        _ => pos,
+                    };
+                    match self.bt_anchored(hay, cand, None, scratch) {
+                        Some(e) => {
+                            n += 1;
+                            if found.is_none() {
+                                found = Some((cand, e));
+                            }
+                            if first_only {
+                                break;
+                            }
+                            pos = if e > cand { e } else { e + 1 };
+                        }
+                        None => pos = cand + 1,
+                    }
+                }
+            }
+        }
+        (n, found)
+    }
+
+    fn anchor_scan(
+        &self,
+        anchor: &Anchor,
+        hay: &[u8],
+        from: usize,
+        first_only: bool,
+        scratch: &mut BtScratch,
+    ) -> (u64, Option<(usize, usize)>) {
+        struct State {
+            n: u64,
+            found: Option<(usize, usize)>,
+            next_allowed: usize,
+            tried_up_to: Option<usize>,
+        }
+        let mut state = State {
+            n: 0,
+            found: None,
+            next_allowed: from,
+            tried_up_to: None,
+        };
+        // Process one literal occurrence at `e`; false = stop.
+        let process = |e: usize, state: &mut State, scratch: &mut BtScratch| -> bool {
+            if e < anchor.min_off {
+                return true;
+            }
+            let hi = e - anchor.min_off;
+            if hi < state.next_allowed || state.tried_up_to.map_or(false, |t| hi <= t) {
+                return true;
+            }
+            let floor = state
+                .next_allowed
+                .max(state.tried_up_to.map_or(from, |t| t + 1));
+            let mut lo = floor;
+            if let Some(mx) = anchor.max_off {
+                lo = lo.max(e.saturating_sub(mx));
+            }
+            // Barrier: the consumed prefix cannot cross a byte
+            // outside the prefix byte set. Walk back from `e`
+            // to `lo` (total work is linear: the floor only
+            // moves forward).
+            let mut b = e;
+            while b > lo && class_has(&anchor.prefix_bytes, hay[b - 1]) {
+                b -= 1;
+            }
+            if b > lo {
+                lo = b;
+            }
+            for cand in lo..=hi {
+                state.tried_up_to = Some(cand);
+                if let Some((cand_off, lit_off)) = anchor.eq_filter {
+                    // Capture text is hay[cand+cand_off..e]; its
+                    // first bytes must reappear after the literal.
+                    // Checking up to 4 here is far cheaper than a
+                    // VM attempt per suffix start.
+                    let cap_len = e - (cand + cand_off);
+                    let mut ok = true;
+                    for j in 0..cap_len.min(4) {
+                        if hay.get(e + lit_off + j) != Some(&hay[cand + cand_off + j]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                }
+                if let Some(end) = self.bt_anchored(hay, cand, None, scratch) {
+                    state.n += 1;
+                    if state.found.is_none() {
+                        state.found = Some((cand, end));
+                    }
+                    state.next_allowed = if end > cand { end } else { end + 1 };
+                    if first_only {
+                        return false;
+                    }
+                    break;
+                }
+            }
+            // Candidates <= hi are now attempted, filtered by a
+            // uniquely-determined occurrence, or impossible for
+            // any later occurrence too (barrier / max offset /
+            // inside the match just found, which ends past hi).
+            state.tried_up_to = Some(state.tried_up_to.map_or(hi, |t| t.max(hi)));
+            true
+        };
+        let lit_pos = from + anchor.min_off;
+        if anchor.lit.len() >= 2 && Self::border_free(&anchor.lit) {
+            // Streaming occurrence scan (no per-occurrence
+            // search restart). Border-free => non-overlapping
+            // spans enumerate every occurrence.
+            let mut stop = false;
+            let streamed = super::for_each_literal_span_from(
+                hay,
+                &anchor.lit,
+                lit_pos,
+                false,
+                false,
+                &mut |e, _| {
+                    if stop {
+                        return false;
+                    }
+                    stop = !process(e, &mut state, scratch);
+                    !stop
+                },
+            );
+            if streamed.is_none() {
+                let mut pos = lit_pos;
+                while let Some(e) = super::find_substring(hay, &anchor.lit, pos) {
+                    if !process(e, &mut state, scratch) {
+                        break;
+                    }
+                    pos = e + 1;
+                }
+            }
+        } else {
+            let mut pos = lit_pos;
+            while let Some(e) = super::find_substring(hay, &anchor.lit, pos) {
+                if !process(e, &mut state, scratch) {
+                    break;
+                }
+                pos = e + 1;
+            }
+        }
+        (state.n, state.found)
+    }
+
+    fn seek_scan(
+        &self,
+        seek: &Regex,
+        hay: &[u8],
+        from: usize,
+        first_only: bool,
+        scratch: &mut BtScratch,
+    ) -> (u64, Option<(usize, usize)>) {
+        let mut n = 0u64;
+        let mut found = None;
+        let mut pos = from;
+        // Reuse the approximation's VM/DFA across rounds:
+        // rebuilding the DFA per round dominated dense-match
+        // Seek scans.
+        let mut vm = Vm::new(&seek.prog, &seek.looks);
+        let mut dfa = seek.make_dfa();
+        while pos <= hay.len() {
+            // Leftmost approximation match: no actual match can
+            // start before `s0`, and one starting in [s0, e0]
+            // is attempted now; failing those, the next actual
+            // start is past `e0`.
+            let Some((s0, e0)) = seek.find_from_vm(hay, pos, &mut vm, &mut dfa) else {
+                break;
+            };
+            let mut matched = false;
+            for cand in s0..=e0.min(hay.len()) {
+                if let Some(end) = self.bt_anchored(hay, cand, None, scratch) {
+                    n += 1;
+                    if found.is_none() {
+                        found = Some((cand, end));
+                    }
+                    if first_only {
+                        return (n, found);
+                    }
+                    pos = if end > cand { end } else { end + 1 };
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                pos = e0 + 1;
+            }
+        }
+        (n, found)
     }
 }
 
@@ -4636,6 +5852,8 @@ struct Vm<'p> {
     seen: Vec<u32>,
     epoch: u32,
     stack: Vec<usize>,
+    /// Reused backtracking-VM scratch (backreference patterns).
+    bt_scratch: BtScratch,
 }
 
 impl<'p> Vm<'p> {
@@ -4650,6 +5868,7 @@ impl<'p> Vm<'p> {
             seen: vec![0; prog.len()],
             epoch: 1,
             stack: Vec::new(),
+            bt_scratch: BtScratch::new(),
         }
     }
 
@@ -5398,5 +6617,98 @@ mod tests {
         let mut hay3 = [0x11u8; 64];
         hay3[40] = 0x10;
         assert_eq!(find_in_set(&c, &t, &hay3, 0), Some(40));
+    }
+
+    /// Differential: candidate generation (anchor / Seek /
+    /// first-set) + bytecode VM must produce exactly the spans
+    /// of brute-force anchored attempts at every position.
+    #[test]
+    fn bt_candidate_generation_matches_bruteforce() {
+        let patterns = [
+            r"(\w+) \1",
+            r"(\w+?) \1",
+            r"([a-z]+) \1",
+            r"(\d+) \1",
+            r"(a+)a\1",
+            r"(ab|a) \1",
+            r"(\w+) \w+ \1",
+            r"(\w+) .*repeat=\1",
+            r"(.)\1",
+            r"((\w)(\w)) \1",
+            r"(\w+)=(\w+) \1=\2",
+            r"(\w+)@\1",
+            r"(a?)*\1",
+            r"(ab)+ \1",
+            r"(\w{2,3}) \1",
+            r"x(\w+) \1",
+            r"(\w+) \1$",
+            r"^(\w+) \1",
+            r"(ERROR|WARN) .*repeat=\1",
+            r"(\w+) .* \1",
+            r"([ab]+) \1 \1",
+        ];
+        let mut haystacks: Vec<Vec<u8>> = vec![
+            b"the the cat dog dog a a aa aa ab ab".to_vec(),
+            b"user=alice repeat=alice user=bob repeat=carol".to_vec(),
+            b"ERROR x repeat=ERROR WARN y repeat=ERROR".to_vec(),
+            b"aaaa aaaa aaa aaa aa aa a a".to_vec(),
+            b"a=b a=b c=d a=c x@y x@x".to_vec(),
+            b"123 123 12 123 1 1".to_vec(),
+            b"".to_vec(),
+            b" ".to_vec(),
+            b"no repeats here at all".to_vec(),
+        ];
+        // Deterministic pseudo-random haystacks over a small
+        // alphabet so backreferences actually hit.
+        let alphabet = b"ab c=repeatw01\n";
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for len in [37usize, 211, 1024] {
+            let mut hay = Vec::with_capacity(len);
+            for _ in 0..len {
+                hay.push(alphabet[(rnd() % alphabet.len() as u64) as usize]);
+            }
+            haystacks.push(hay);
+        }
+        for pat in patterns {
+            let re = Regex::new(pat).unwrap();
+            assert!(re.bt.is_some(), "pattern should take bt path: {pat}");
+            for hay in &haystacks {
+                // Brute force: anchored attempt at every start.
+                let mut scratch = BtScratch::new();
+                let mut brute = Vec::new();
+                let mut pos = 0usize;
+                while pos <= hay.len() {
+                    match re.bt_anchored(hay, pos, None, &mut scratch) {
+                        Some(e) => {
+                            brute.push((pos, e));
+                            pos = if e > pos { e } else { e + 1 };
+                        }
+                        None => pos += 1,
+                    }
+                }
+                // Public API spans.
+                let mut spans = Vec::new();
+                let mut pos = 0usize;
+                while let Some((a, b)) = re.find_from(hay, pos) {
+                    spans.push((a, b));
+                    pos = if b > a { b } else { b + 1 };
+                    if pos > hay.len() {
+                        break;
+                    }
+                }
+                assert_eq!(spans, brute, "span mismatch pat={pat} hay={hay:?}");
+                assert_eq!(
+                    re.count(hay),
+                    brute.len() as u64,
+                    "count mismatch pat={pat} hay={hay:?}"
+                );
+            }
+        }
     }
 }

@@ -10,8 +10,10 @@
 //! JSON derive; a capability layer that forces naive loops would lose
 //! on real workloads. The helpers are plain functions — wrap them in
 //! [`needs!`](crate::needs) at your call site to gate them behind a
-//! capability token. Zero dependencies: AVX2 memchr where the CPU
-//! supports it (runtime-detected), SWAR fallback elsewhere.
+//! capability token. Zero dependencies: AVX2/AVX-512 kernels on
+//! x86_64 (runtime-detected), 16-byte wasm `simd128` / aarch64
+//! NEON kernels where those are compile-time features, SWAR
+//! streaming scans as the scalar fallback.
 //!
 //! ```
 //! assert_eq!(typedcaps::fast::count_substring(b"ERROR x ERROR", b"ERROR"), 2);
@@ -20,10 +22,21 @@
 
 #[path = "fast_regex.rs"]
 pub mod regex;
+
+/// 16-byte SIMD kernels (wasm simd128 / aarch64 NEON) for the
+/// targets the AVX2 paths do not cover. Compiled only where the
+/// feature is a compile-time guarantee; scalar/SWAR elsewhere.
+#[cfg(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+#[path = "fast_simd.rs"]
+pub(crate) mod simd16;
 pub use regex::{Regex, RegexError};
 
 /// Index of first occurrence of `needle` byte at/after `from`.
-/// AVX2 (runtime-detected, x86_64) with SWAR fallback elsewhere.
+/// AVX2 (runtime-detected, x86_64), wasm simd128 / NEON where
+/// compiled in, SWAR fallback elsewhere.
 #[inline]
 pub fn memchr(needle: u8, haystack: &[u8], from: usize) -> Option<usize> {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
@@ -42,6 +55,15 @@ pub fn memchr(needle: u8, haystack: &[u8], from: usize) -> Option<usize> {
             // SAFETY: AVX2 checked at runtime; reads stay in-bounds
             // (only full 32-byte chunks inside the slice are loaded).
             return unsafe { memchr_avx2(needle, haystack, from) };
+        }
+    }
+    #[cfg(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    {
+        if haystack.len().saturating_sub(from) >= 16 {
+            return simd16::memchr(needle, haystack, from);
         }
     }
     memchr_swar(needle, haystack, from)
@@ -253,6 +275,15 @@ pub(crate) fn memchr_pair(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<
             return unsafe { memchr_pair_avx2(a, b, haystack, from) };
         }
     }
+    #[cfg(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    {
+        if haystack.len().saturating_sub(from) >= 17 {
+            return simd16::memchr_pair(a, b, haystack, from);
+        }
+    }
     let mut pos = from;
     while let Some(hit) = memchr(a, haystack, pos) {
         if haystack.get(hit + 1) == Some(&b) {
@@ -359,6 +390,15 @@ pub(crate) fn memchr_triple(a: u8, b: u8, c: u8, haystack: &[u8], from: usize) -
         if haystack.len().saturating_sub(from) >= 34 && is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 checked; all three loads in-bounds.
             return unsafe { memchr_triple_avx2(a, b, c, haystack, from) };
+        }
+    }
+    #[cfg(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    {
+        if haystack.len().saturating_sub(from) >= 18 {
+            return simd16::memchr_triple(a, b, c, haystack, from);
         }
     }
     let mut pos = from;
@@ -616,6 +656,20 @@ pub(crate) fn for_each_literal_span_from(
             return Some(());
         }
     }
+    #[cfg(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    {
+        if !pat.is_empty() && data.len().saturating_sub(from) >= 32 {
+            find_literal_spans_16(data, pat, from, ci, word, f);
+            return Some(());
+        }
+    }
+    if !pat.is_empty() && data.len().saturating_sub(from) >= 64 {
+        find_literal_spans_swar(data, pat, from, ci, word, f);
+        return Some(());
+    }
     let _ = (data, pat, from, ci, word, f);
     None
 }
@@ -822,6 +876,25 @@ pub(crate) fn for_each_multi_literal_span(
             return Some(());
         }
     }
+    #[cfg(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    {
+        if !pats.is_empty()
+            && pats.len() <= 8
+            && pats.iter().all(|p| !p.is_empty())
+            && data.len() >= 32
+        {
+            find_multi_literal_spans_16(data, pats, word, f);
+            return Some(());
+        }
+    }
+    if !pats.is_empty() && pats.len() <= 8 && pats.iter().all(|p| !p.is_empty()) && data.len() >= 64
+    {
+        find_multi_literal_spans_swar(data, pats, word, f);
+        return Some(());
+    }
     let _ = (data, pats, word, f);
     None
 }
@@ -979,6 +1052,643 @@ unsafe fn multi_scan<const K: usize>(
         }
         if cand == before {
             cand += 1;
+        }
+    }
+}
+
+// ---- 16-byte SIMD scans (wasm simd128 / aarch64 NEON) ---------------
+//
+// Twins of the AVX2 literal/Teddy/count scans above at 16-byte
+// width, sharing candidate verification and non-overlap rules.
+// These are what make `worker` (literal span), `ERROR|WARN`
+// (Teddy multi-literal) and `count_substring` fast off x86_64.
+
+/// Teddy nibble tables at 16-byte width (see `Teddy`).
+#[cfg(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+pub(crate) struct Teddy16 {
+    lo: [[u8; 16]; 3],
+    hi: [[u8; 16]; 3],
+    k: usize,
+}
+
+#[cfg(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+impl Teddy16 {
+    pub(crate) fn new(patterns: &[&[u8]], off: usize, k: usize, ci: bool) -> Option<Teddy16> {
+        if patterns.is_empty() || patterns.len() > 8 || k == 0 || k > 3 {
+            return None;
+        }
+        if patterns.iter().any(|p| p.len() < off + k) {
+            return None;
+        }
+        let mut lo = [[0u8; 16]; 3];
+        let mut hi = [[0u8; 16]; 3];
+        for (pi, p) in patterns.iter().enumerate() {
+            let bit = (1u8 << pi) | 0x80;
+            for j in 0..k {
+                let b = p[off + j];
+                let variants = if ci && b.is_ascii_alphabetic() {
+                    [b.to_ascii_lowercase(), b.to_ascii_uppercase()]
+                } else {
+                    [b, b]
+                };
+                for v in variants {
+                    lo[j][(v & 0x0f) as usize] |= bit;
+                    hi[j][(v >> 4) as usize] |= bit;
+                }
+            }
+        }
+        Some(Teddy16 { lo, hi, k })
+    }
+
+    /// Nibble tables preloaded into registers for a whole scan
+    /// (reloading them per block dominated sparse scans, as on
+    /// AVX2 before `multi_scan` hoisted them).
+    fn tables(&self) -> [(simd16::V, simd16::V); 3] {
+        [
+            (
+                simd16::load_table(&self.lo[0]),
+                simd16::load_table(&self.hi[0]),
+            ),
+            (
+                simd16::load_table(&self.lo[1]),
+                simd16::load_table(&self.hi[1]),
+            ),
+            (
+                simd16::load_table(&self.lo[2]),
+                simd16::load_table(&self.hi[2]),
+            ),
+        ]
+    }
+
+    /// Candidate mask for the 16 bytes at `i`, tables preloaded.
+    /// Caller guarantees `i + 16 + k - 1 <= len`.
+    #[inline]
+    fn mask_at(
+        &self,
+        tables: &[(simd16::V, simd16::V); 3],
+        ptr: *const u8,
+        i: usize,
+    ) -> simd16::Mask {
+        let mut acc: Option<simd16::V> = None;
+        for j in 0..self.k {
+            // SAFETY: caller bounds.
+            let chunk = unsafe { simd16::load(ptr.add(i + j)) };
+            let m = simd16::nibble_mask_vec(chunk, tables[j].0, tables[j].1);
+            acc = Some(match acc {
+                None => m,
+                Some(a) => simd16::and(a, m),
+            });
+        }
+        simd16::mask_of(acc.unwrap())
+    }
+}
+
+/// 16-byte twin of `find_literal_spans_avx2`.
+#[cfg(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+fn find_literal_spans_16(
+    data: &[u8],
+    pat: &[u8],
+    from: usize,
+    ci: bool,
+    word: bool,
+    f: &mut impl FnMut(usize, usize) -> bool,
+) {
+    if data.len() < pat.len() {
+        return;
+    }
+    let last = data.len() - pat.len();
+    let tri = if pat.len() >= 3 {
+        (0..pat.len() - 2)
+            .min_by_key(|&i| {
+                byte_rarity(pat[i]) as u16
+                    + byte_rarity(pat[i + 1]) as u16
+                    + byte_rarity(pat[i + 2]) as u16
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let (mode, off, teddy) = if ci {
+        let k = pat.len().min(3);
+        let off = if pat.len() >= 3 { tri } else { 0 };
+        (3u8, off, Teddy16::new(&[pat], off, k, true))
+    } else {
+        let (mode, off) = literal_prefilter(pat);
+        (mode, off, None)
+    };
+    let verify = PatVerify::new(pat, ci);
+    let teddy_tables = teddy.as_ref().map(|t| t.tables());
+    let pa = simd16::splat(pat[off]);
+    let pb = simd16::splat(pat[(off + 1).min(pat.len() - 1)]);
+    let pc = simd16::splat(pat[(off + 2).min(pat.len() - 1)]);
+    let ptr = data.as_ptr();
+    let scan_end = last + off + 1;
+    let mut pos = from;
+    let mut i = from + off;
+    // Candidate mask for the block at `at`; caller bounds
+    // `at + 18 <= len` (shifted loads / Teddy k <= 3).
+    let mask_at = |at: usize| -> simd16::Mask {
+        if mode == 3 {
+            match (&teddy, &teddy_tables) {
+                (Some(t), Some(tables)) => t.mask_at(tables, ptr, at),
+                _ => simd16::Mask::EMPTY,
+            }
+        } else {
+            // SAFETY: at+18 <= len per caller.
+            unsafe {
+                let x = simd16::load(ptr.add(at));
+                let mut eq = simd16::eq_vec(x, pa);
+                if mode >= 1 {
+                    let y = simd16::load(ptr.add(at + 1));
+                    eq = simd16::and(eq, simd16::eq_vec(y, pb));
+                }
+                if mode >= 2 {
+                    let z = simd16::load(ptr.add(at + 2));
+                    eq = simd16::and(eq, simd16::eq_vec(z, pc));
+                }
+                simd16::mask_of(eq)
+            }
+        }
+    };
+    while i + 66 <= data.len() && i < scan_end {
+        let masks = [
+            mask_at(i),
+            mask_at(i + 16),
+            mask_at(i + 32),
+            mask_at(i + 48),
+        ];
+        if (masks[0] | masks[1] | masks[2] | masks[3]).is_empty() {
+            i += 64;
+            continue;
+        }
+        for (blk, mut mask) in masks.into_iter().enumerate() {
+            while !mask.is_empty() {
+                let bit = mask.pop_first();
+                let cand = i + blk * 16 + bit - off;
+                if cand < pos || cand > last {
+                    continue;
+                }
+                if verify.check(data, cand) && (!word || word_ok_at(data, cand, cand + pat.len())) {
+                    if !f(cand, cand + pat.len()) {
+                        return;
+                    }
+                    pos = cand + pat.len();
+                } else if cand >= pos {
+                    pos = cand + 1;
+                }
+            }
+        }
+        i += 64;
+    }
+    while i + 18 <= data.len() && i < scan_end {
+        let mut mask = mask_at(i);
+        while !mask.is_empty() {
+            let bit = mask.pop_first();
+            let cand = i + bit - off;
+            if cand < pos || cand > last {
+                continue;
+            }
+            if verify.check(data, cand) && (!word || word_ok_at(data, cand, cand + pat.len())) {
+                if !f(cand, cand + pat.len()) {
+                    return;
+                }
+                pos = cand + pat.len();
+            } else if cand >= pos {
+                pos = cand + 1;
+            }
+        }
+        i += 16;
+    }
+    let mut cand = pos.max(i.saturating_sub(off));
+    while cand <= last {
+        if verify.check(data, cand) && (!word || word_ok_at(data, cand, cand + pat.len())) {
+            if !f(cand, cand + pat.len()) {
+                return;
+            }
+            cand += pat.len();
+        } else {
+            cand += 1;
+        }
+    }
+}
+
+/// 16-byte twin of `find_multi_literal_spans_avx2` + `multi_scan`.
+#[cfg(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+fn find_multi_literal_spans_16(
+    data: &[u8],
+    pats: &[&[u8]],
+    word: bool,
+    f: &mut impl FnMut(usize, usize) -> bool,
+) {
+    let min_len = pats.iter().map(|p| p.len()).min().unwrap_or(0);
+    if min_len == 0 || data.len() < min_len {
+        return;
+    }
+    let pair_score: u32 = if min_len >= 2 {
+        pats.iter()
+            .map(|p| byte_rarity(p[0]) as u32 * byte_rarity(p[1]) as u32)
+            .sum()
+    } else {
+        u32::MAX
+    };
+    let k = if min_len >= 3 && pair_score > 8000 {
+        3
+    } else {
+        min_len.min(2)
+    };
+    let Some(teddy) = Teddy16::new(pats, 0, k, false) else {
+        return;
+    };
+    let verifies: Vec<PatVerify> = pats.iter().map(|p| PatVerify::new(p, false)).collect();
+    let tables = teddy.tables();
+    // Few, rare first bytes (`ERROR|WARN` -> {E, W}): an eq-OR
+    // first-byte mask is several ops cheaper per block than
+    // Teddy's swizzle chains at 16-byte width, and candidates
+    // are rare enough that verify cost does not dominate.
+    // Common-letter first bytes keep Teddy.
+    let mut firsts: Vec<u8> = Vec::new();
+    for p in pats {
+        if !firsts.contains(&p[0]) {
+            firsts.push(p[0]);
+        }
+    }
+    let first_splats: Vec<simd16::V> =
+        if firsts.len() <= 4 && firsts.iter().all(|&b| byte_rarity(b) <= 100) {
+            firsts.iter().map(|&b| simd16::splat(b)).collect()
+        } else {
+            Vec::new()
+        };
+    let mask_at = |at: usize| -> simd16::Mask {
+        if first_splats.is_empty() {
+            teddy.mask_at(&tables, data.as_ptr(), at)
+        } else {
+            // SAFETY: caller bounds at+16 <= len (loops below
+            // guarantee at+18 via the Teddy bound).
+            let chunk = unsafe { simd16::load(data.as_ptr().add(at)) };
+            let mut m = simd16::Mask::EMPTY;
+            for sp in &first_splats {
+                m = m | simd16::eq_mask(chunk, *sp);
+            }
+            m
+        }
+    };
+    let last = data.len() - min_len;
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    // Returns false when the callback asks to stop.
+    let mut handle = |cand: usize, pos: &mut usize| -> bool {
+        for (p, v) in pats.iter().zip(&verifies) {
+            if v.check(data, cand) && (!word || word_ok_at(data, cand, cand + p.len())) {
+                *pos = cand + p.len();
+                return f(cand, cand + p.len());
+            }
+        }
+        if cand >= *pos {
+            *pos = cand + 1;
+        }
+        true
+    };
+    while i + 66 <= data.len() && i <= last {
+        let masks = [
+            mask_at(i),
+            mask_at(i + 16),
+            mask_at(i + 32),
+            mask_at(i + 48),
+        ];
+        if (masks[0] | masks[1] | masks[2] | masks[3]).is_empty() {
+            i += 64;
+            continue;
+        }
+        for (blk, mut mask) in masks.into_iter().enumerate() {
+            while !mask.is_empty() {
+                let bit = mask.pop_first();
+                let cand = i + blk * 16 + bit;
+                if cand < pos || cand > last {
+                    continue;
+                }
+                if !handle(cand, &mut pos) {
+                    return;
+                }
+            }
+        }
+        i += 64;
+    }
+    while i + 18 <= data.len() && i <= last {
+        let mut mask = mask_at(i);
+        while !mask.is_empty() {
+            let bit = mask.pop_first();
+            let cand = i + bit;
+            if cand < pos || cand > last {
+                continue;
+            }
+            if !handle(cand, &mut pos) {
+                return;
+            }
+        }
+        i += 16;
+    }
+    let mut cand = pos.max(i);
+    while cand <= last {
+        let before = cand;
+        if !handle(cand, &mut cand) {
+            return;
+        }
+        if cand == before {
+            cand += 1;
+        }
+    }
+}
+
+/// 16-byte twin of `count_range_avx2`.
+#[cfg(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+#[allow(clippy::too_many_arguments)]
+fn count_range_16(
+    haystack: &[u8],
+    pattern: &[u8],
+    range_start: usize,
+    range_end: usize,
+    mode: u8,
+    off: usize,
+) -> (u64, Option<usize>, usize) {
+    let last_start = haystack.len() - pattern.len();
+    let end = range_end.min(last_start + 1);
+    if range_start >= end {
+        return (0, None, range_start);
+    }
+    let verify = PatVerify::new(pattern, false);
+    let pa = simd16::splat(pattern[off]);
+    let pb = simd16::splat(pattern[(off + 1).min(pattern.len() - 1)]);
+    let pc = simd16::splat(pattern[(off + 2).min(pattern.len() - 1)]);
+    let (mut n, mut pos) = (0u64, range_start);
+    let mut first = None;
+    let mut last_end = range_start;
+    let scan_start = range_start + off;
+    let scan_end = end + off;
+    let mut i = scan_start;
+    let ptr = haystack.as_ptr();
+    let mask_at = |at: usize| -> simd16::Mask {
+        // SAFETY: caller bounds at+18 <= len.
+        unsafe {
+            let x = simd16::load(ptr.add(at));
+            let mut eq = simd16::eq_vec(x, pa);
+            if mode >= 1 {
+                let y = simd16::load(ptr.add(at + 1));
+                eq = simd16::and(eq, simd16::eq_vec(y, pb));
+            }
+            if mode >= 2 {
+                let z = simd16::load(ptr.add(at + 2));
+                eq = simd16::and(eq, simd16::eq_vec(z, pc));
+            }
+            simd16::mask_of(eq)
+        }
+    };
+    while i + 66 <= haystack.len() && i < scan_end {
+        let masks = [
+            mask_at(i),
+            mask_at(i + 16),
+            mask_at(i + 32),
+            mask_at(i + 48),
+        ];
+        if !(masks[0] | masks[1] | masks[2] | masks[3]).is_empty() {
+            for (blk, mut mask) in masks.into_iter().enumerate() {
+                while !mask.is_empty() {
+                    let bit = mask.pop_first();
+                    let cand = i + blk * 16 + bit - off;
+                    if cand < pos || cand >= end {
+                        continue;
+                    }
+                    if verify.check(haystack, cand) {
+                        if first.is_none() {
+                            first = Some(cand);
+                        }
+                        n += 1;
+                        last_end = cand + pattern.len();
+                        pos = last_end;
+                    } else {
+                        pos = cand + 1;
+                    }
+                }
+            }
+        }
+        i += 64;
+    }
+    while i + 18 <= haystack.len() && i < scan_end {
+        let mut mask = mask_at(i);
+        while !mask.is_empty() {
+            let bit = mask.pop_first();
+            let cand = i + bit - off;
+            if cand < pos || cand >= end {
+                continue;
+            }
+            if verify.check(haystack, cand) {
+                if first.is_none() {
+                    first = Some(cand);
+                }
+                n += 1;
+                last_end = cand + pattern.len();
+                pos = last_end;
+            } else {
+                pos = cand + 1;
+            }
+        }
+        i += 16;
+    }
+    pos = pos.max(i.saturating_sub(off));
+    while pos < end {
+        let Some(cand) = find_candidate(haystack, pattern, pos) else {
+            break;
+        };
+        if cand >= end {
+            break;
+        }
+        if haystack[cand..cand + pattern.len()]
+            .iter()
+            .zip(pattern)
+            .all(|(a, b)| a == b)
+        {
+            if first.is_none() {
+                first = Some(cand);
+            }
+            n += 1;
+            last_end = cand + pattern.len();
+            pos = last_end;
+        } else {
+            pos = cand + 1;
+        }
+    }
+    (n, first, last_end)
+}
+
+// ---- SWAR streaming scans (scalar fallback) --------------------------
+//
+// For targets with neither AVX2 nor 16-byte SIMD (scalar WASM,
+// older x86, other arches): one streaming pass over 8-byte SWAR
+// candidate masks instead of restarting a substring search per
+// occurrence, which was the scalar-WASM `worker` cliff.
+
+/// SWAR equality mask: 0x80 bit per byte lane equal to `byte`.
+#[inline]
+fn swar_eq_mask(chunk: u64, byte: u8) -> u64 {
+    let x = chunk ^ u64::from_ne_bytes([byte; 8]);
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+fn find_literal_spans_swar(
+    data: &[u8],
+    pat: &[u8],
+    from: usize,
+    ci: bool,
+    word: bool,
+    f: &mut impl FnMut(usize, usize) -> bool,
+) {
+    if data.len() < pat.len() {
+        return;
+    }
+    let last = data.len() - pat.len();
+    let (mode, off) = if ci { (0, 0) } else { literal_prefilter(pat) };
+    let _ = mode;
+    let verify = PatVerify::new(pat, ci);
+    let anchor = pat[off];
+    let anchor_alt = if ci && anchor.is_ascii_alphabetic() {
+        Some(if anchor.is_ascii_lowercase() {
+            anchor.to_ascii_uppercase()
+        } else {
+            anchor.to_ascii_lowercase()
+        })
+    } else {
+        None
+    };
+    let mut pos = from;
+    let mut i = from + off;
+    while i + 8 <= data.len() && i <= last + off {
+        let chunk = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
+        let mut mask = swar_eq_mask(chunk, anchor);
+        if let Some(alt) = anchor_alt {
+            mask |= swar_eq_mask(chunk, alt);
+        }
+        while mask != 0 {
+            let bit = (mask.trailing_zeros() / 8) as usize;
+            mask &= mask - 1;
+            let cand = i + bit - off;
+            if cand < pos || cand > last {
+                continue;
+            }
+            if verify.check(data, cand) && (!word || word_ok_at(data, cand, cand + pat.len())) {
+                if !f(cand, cand + pat.len()) {
+                    return;
+                }
+                pos = cand + pat.len();
+            } else if cand >= pos {
+                pos = cand + 1;
+            }
+        }
+        i += 8;
+    }
+    let mut cand = pos.max(i.saturating_sub(off));
+    while cand <= last {
+        if verify.check(data, cand) && (!word || word_ok_at(data, cand, cand + pat.len())) {
+            if !f(cand, cand + pat.len()) {
+                return;
+            }
+            cand += pat.len();
+        } else {
+            cand += 1;
+        }
+    }
+}
+
+fn find_multi_literal_spans_swar(
+    data: &[u8],
+    pats: &[&[u8]],
+    word: bool,
+    f: &mut impl FnMut(usize, usize) -> bool,
+) {
+    let min_len = pats.iter().map(|p| p.len()).min().unwrap_or(0);
+    if min_len == 0 || data.len() < min_len {
+        return;
+    }
+    let verifies: Vec<PatVerify> = pats.iter().map(|p| PatVerify::new(p, false)).collect();
+    let mut firsts: Vec<u8> = Vec::new();
+    for p in pats {
+        if !firsts.contains(&p[0]) {
+            firsts.push(p[0]);
+        }
+    }
+    let last = data.len() - min_len;
+    let mut pos = 0usize;
+    let mut handle = |cand: usize, pos: &mut usize| -> bool {
+        for (p, v) in pats.iter().zip(&verifies) {
+            if v.check(data, cand) && (!word || word_ok_at(data, cand, cand + p.len())) {
+                *pos = cand + p.len();
+                return f(cand, cand + p.len());
+            }
+        }
+        if cand >= *pos {
+            *pos = cand + 1;
+        }
+        true
+    };
+    if firsts.len() <= 8 {
+        let mut i = 0usize;
+        while i + 8 <= data.len() && i <= last {
+            let chunk = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
+            let mut mask = 0u64;
+            for &b in &firsts {
+                mask |= swar_eq_mask(chunk, b);
+            }
+            while mask != 0 {
+                let bit = (mask.trailing_zeros() / 8) as usize;
+                mask &= mask - 1;
+                let cand = i + bit;
+                if cand < pos || cand > last {
+                    continue;
+                }
+                if !handle(cand, &mut pos) {
+                    return;
+                }
+            }
+            i += 8;
+        }
+        let mut cand = pos.max(i);
+        while cand <= last {
+            let before = cand;
+            if !handle(cand, &mut cand) {
+                return;
+            }
+            if cand == before {
+                cand += 1;
+            }
+        }
+    } else {
+        let mut table = [false; 256];
+        for &b in &firsts {
+            table[b as usize] = true;
+        }
+        let mut cand = 0usize;
+        while cand <= last {
+            if cand >= pos && table[data[cand] as usize] {
+                if !handle(cand, &mut pos) {
+                    return;
+                }
+                cand = pos.max(cand + 1);
+            } else {
+                cand += 1;
+            }
         }
     }
 }
@@ -1327,6 +2037,16 @@ fn count_substring_range(
             return unsafe {
                 count_range_avx2(haystack, pattern, range_start, range_end, mode, off)
             };
+        }
+    }
+    #[cfg(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    {
+        if range_end.saturating_sub(range_start) >= 4096 {
+            let (mode, off) = literal_prefilter(pattern);
+            return count_range_16(haystack, pattern, range_start, range_end, mode, off);
         }
     }
     let last_start = haystack.len() - pattern.len();
@@ -2361,6 +3081,15 @@ pub fn count_byte(haystack: &[u8], needle: u8) -> u64 {
             return unsafe { count_byte_avx2(haystack, needle) };
         }
     }
+    #[cfg(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    {
+        if haystack.len() >= 16 {
+            return simd16::count_byte(haystack, needle);
+        }
+    }
     let mut n = 0u64;
     let broadcast = u64::from_ne_bytes([needle; 8]);
     let mut chunks = haystack.chunks_exact(8);
@@ -2862,6 +3591,15 @@ pub fn memchr2(a: u8, b: u8, haystack: &[u8], from: usize) -> Option<usize> {
         if haystack.len().saturating_sub(from) >= 32 && is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 checked; full in-bounds chunks only.
             return unsafe { memchr2_avx2(a, b, haystack, from) };
+        }
+    }
+    #[cfg(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    {
+        if haystack.len().saturating_sub(from) >= 16 {
+            return simd16::memchr2(a, b, haystack, from);
         }
     }
     let mut i = from;
