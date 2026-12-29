@@ -142,3 +142,11 @@ contended, min ms over 7 rounds. Native: `(\w+) \1`
 losing to JS in WASM: `(\w+)=(\w+) \1` 201 vs 133.6 and the
 `.*repeat=\1` shape 34.8 (simd128) vs 20.7. Full tables and
 caveats: COMPETITOR_MATRIX.md round 16.
+
+Phone WASM re-race (2026-12-29, 10MB log generated
+in-browser, identical match counts): 3 wins / 3 losses vs
+JS RegExp — `status=\d+` **8.7** vs 15.0ms,
+`(?<=status=)\d+` **18.3** vs 30.1ms, `(\w+) \1`
+**74.9** vs 102.9ms; losing `ERROR|WARN|FATAL` 7.6 vs
+**3.4**ms, `worker-\d+` 13.4 vs **12.0**ms,
+`INFO(?! user=alice)` 7.5 vs **3.8**ms.
