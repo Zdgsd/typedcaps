@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `fast::Regex`: positive/negative lookahead `(?=...)` /
+  `(?!...)`, nested and with alternation inside, as a
+  zero-width anchored sub-match. Literal/first-byte prefilters
+  still apply (a literal inside a positive lookahead is a
+  required literal); lookahead patterns run the anchored plan /
+  Pike VM instead of the lazy DFA. No lookbehind or
+  backreferences; the `search`/`tgrep` engine is unchanged.
+  Benchmarked against fancy-regex lookahead shapes in
+  COMPETITOR_MATRIX.md (round 13).
+
 ## [0.1.4] - 2026-12-28
 
 ### Changed

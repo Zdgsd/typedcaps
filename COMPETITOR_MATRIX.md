@@ -363,3 +363,50 @@ could flip on a differently loaded machine; the kernel gap
 behind the earlier flips is closed. fancy-regex still
 supports look-around/backreferences, which fast::Regex does
 not; shared subset only.
+
+## Round 13: lookahead in fast::Regex
+
+`fast::Regex` now supports positive and negative lookahead,
+`(?=...)` / `(?!...)`, including nesting and alternation inside.
+It is a zero-width assertion evaluated by an anchored sub-match
+at the current position (the inner pattern is itself a compiled
+`Regex`); inner anchors see the full haystack. Patterns
+containing lookahead skip the lazy DFA and run the anchored
+plan / Pike VM, with literal and first-byte prefilters still
+applied: a literal inside a positive lookahead counts as a
+required literal (`\w+(?=@)` on a buffer with no `@` is an
+absent-literal scan; `(?=\d{4}-)\d{4}` takes candidates from
+`-` occurrences at the bounded offset), a failed leading
+run + lookahead attempt skips the whole run, and
+`<run>` + exact-literal lookahead (`\d+(?= ms=)`) takes
+candidates from literal occurrences shifted back to the run
+start. Not supported: lookbehind, backreferences, capture
+extraction (including inside lookahead). The `search`/`tgrep`
+engine is unchanged and still rejects lookaround. Cost note:
+each position a thread reaches a lookahead pays an anchored
+sub-match, so `(?=.*x)` attempted at every position is
+quadratic in the worst case, as in backtracking engines.
+
+Same 10MB log, count, 7 interleaved rounds, identical match
+spans (not just counts) asserted against fancy-regex 0.22,
+min ms (`cargo run --release --example bench_lookahead`).
+Two runs agreed; load ~0.5-1.7 during the cleaner runs:
+
+| pattern | count | round 13 | fancy-regex 0.22 | verdict |
+|---|---|---|---|---|
+| `ERROR(?= user=)` | 1230 | **0.39** | 0.63 | WIN |
+| `ERROR(?= user=\w+ worker-\d+ status=5)` | 432 | **0.48** | 0.81 | WIN |
+| `INFO(?! user=alice)` | 96364 | **5.23** | 68.65 | WIN |
+| `status=\d{3}(?= ms=)` | 120981 | **5.58** | 27.64 | WIN |
+| `status=\d+(?!\d)` | 120981 | **5.75** | 68.12 | WIN |
+| `\d+(?= ms=)` | 120981 | **8.19** | 22.30 | WIN |
+| `user=\w+(?= worker-)` | 120981 | **7.93** | 37.11 | WIN |
+| `worker-\d+(?= status=(?:200\|404))` | 40119 | **9.06** | 20.36 | WIN |
+| `(?=ERROR)ERROR` | 1230 | **0.41** | 57.49 | WIN |
+| `(?=\d{4}-)\d{4}` | 120981 | **9.30** | 197.34 | WIN |
+| `ms=\d+(?!\d)` | 120981 | **6.19** | 73.89 | WIN |
+| `\w+(?=@)` (no match) | 0 | 0.22 | 0.22 | TIE (absent-literal scan both sides) |
+
+11/12 WIN, one sub-millisecond tie. fancy-regex still
+supports lookbehind and backreferences, which fast::Regex
+does not; shared subset only.
