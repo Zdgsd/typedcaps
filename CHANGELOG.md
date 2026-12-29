@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `fast::Regex` speed (round 16): 16-byte SIMD kernels for
+  wasm `simd128` and aarch64 NEON mirroring the AVX2
+  prefilters, streaming SWAR scalar fallbacks (incl.
+  memchr-family jumps for 1–3-byte first-byte sets), a flat
+  bytecode backtracker for backreference patterns (explicit
+  stack, reused scratch, zero allocation per attempt), and
+  generalized required-literal anchoring for unbounded-offset
+  literals (`(\w+) \1`: ~24x native, ~38x WASM on the 10MB
+  bench logs, identical counts/spans asserted). See
+  COMPETITOR_MATRIX.md round 16.
 - Strict typestate capability mode (`typedcaps::strict`,
   opt-in; crate-root tokens unchanged): unforgeable scoped
   tokens (Fs root confinement incl. symlink escapes,

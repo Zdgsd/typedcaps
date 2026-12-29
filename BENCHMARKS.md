@@ -122,3 +122,23 @@ parallel x4 16.0ms (spawn included, identical `110089` output).
 See OSS_BENCHMARKS.md round 2 for sizes/patterns, framework
 workloads (serde_json/regex/ignore/walkdir/toml/httparse), and
 the checker qualified-path fix (ripgrep audit 7,470 → 457).
+
+## Update 2026-12-29: regex Tier 0+1 (SIMD16, bytecode backtracker, anchoring)
+
+SIMD prefilters now exist for wasm `simd128` and aarch64 NEON
+as well as AVX2; backreference patterns run a flat bytecode
+backtracker with zero allocation per attempt and
+required-literal anchored candidate generation. 10MB logs,
+count, identical counts/spans asserted; shared VM heavily
+contended, min ms over 7 rounds. Native: `(\w+) \1`
+649.9 → **27.3ms**, `(\w+) (\w+) \1` 1094.1 → **275.7**,
+`worker` 3.56 → **1.12**; vs fancy-regex on the deterministic
+10MiB bench log, `(\w+) \1` **34.4** vs 1277.0ms
+(`bench/src/bin/bench_tier01.rs`). WASM in Node/V8:
+`(\w+) \1` 1315 → **34.2** scalar / **34.3** simd128
+(JS RegExp 88.2), `ERROR|WARN` 13.2 → 4.9 / **3.9** (JS 4.4),
+`worker` 38.2 → 6.9 / **2.6** (JS 13.1),
+`(?<=status=)\d+` 12.6 → 9.1 / **6.3** (JS 33.5). Still
+losing to JS in WASM: `(\w+)=(\w+) \1` 201 vs 133.6 and the
+`.*repeat=\1` shape 34.8 (simd128) vs 20.7. Full tables and
+caveats: COMPETITOR_MATRIX.md round 16.

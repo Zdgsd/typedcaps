@@ -322,6 +322,46 @@ pub(crate) fn memchr2(a: u8, b: u8, hay: &[u8], from: usize) -> Option<usize> {
         .map(|o| i + o)
 }
 
+/// First index >= `from` with `hay[i]` in {a, b, c}.
+pub(crate) fn memchr3(a: u8, b: u8, c: u8, hay: &[u8], from: usize) -> Option<usize> {
+    let (pa, pb, pc) = (splat(a), splat(b), splat(c));
+    let mut i = from;
+    while i + 64 <= hay.len() {
+        // SAFETY: i+64 <= len; four in-bounds loads.
+        let masks = unsafe {
+            let mut ms = [Mask::EMPTY; 4];
+            for (k, m) in ms.iter_mut().enumerate() {
+                let chunk = load(hay.as_ptr().add(i + k * 16));
+                *m = eq_mask(chunk, pa) | eq_mask(chunk, pb) | eq_mask(chunk, pc);
+            }
+            ms
+        };
+        if !(masks[0] | masks[1] | masks[2] | masks[3]).is_empty() {
+            for (k, m) in masks.iter().enumerate() {
+                if !m.is_empty() {
+                    return Some(i + k * 16 + m.first());
+                }
+            }
+        }
+        i += 64;
+    }
+    while i + 16 <= hay.len() {
+        // SAFETY: i+16 <= len.
+        let m = unsafe {
+            let chunk = load(hay.as_ptr().add(i));
+            eq_mask(chunk, pa) | eq_mask(chunk, pb) | eq_mask(chunk, pc)
+        };
+        if !m.is_empty() {
+            return Some(i + m.first());
+        }
+        i += 16;
+    }
+    hay[i.min(hay.len())..]
+        .iter()
+        .position(|&x| x == a || x == b || x == c)
+        .map(|o| i + o)
+}
+
 /// First index >= `from` where `hay[i] == a && hay[i+1] == b`
 /// (shifted-load compare; the overlapping load is the point).
 pub(crate) fn memchr_pair(a: u8, b: u8, hay: &[u8], from: usize) -> Option<usize> {
