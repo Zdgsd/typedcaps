@@ -35,7 +35,8 @@ edition", no feature flag to enable, and no second package:
   prefilters (AVX2 / wasm simd128 / NEON), and a linear-time
   DFA/Pike core for non-backreference patterns:
   `find` / `count` (0.1.6); `find_iter` / `split` /
-  `replace_all` are on main, unreleased.
+  `replace_all` / `captures_len` are on main, unreleased
+  (round 19, not in the published 0.1.6 crate).
   Capture extraction and Unicode classes are not yet exposed
   (see COMPETITOR_MATRIX.md for honest per-pattern wins/losses
   vs JS RegExp, `regex`, `fancy-regex`, and ripgrep).
@@ -131,7 +132,12 @@ imports, globs), same-file `macro_rules!` bodies propagate to
 invocation sites, and compile-time reads (`include_str!`, `env!`)
 count as capability use. `--seatbelt` adds strict minting plus a
 `#![forbid(unsafe_code)]` crate-root requirement; `--json` emits
-machine-readable diagnostics.
+machine-readable diagnostics. On `main` (unreleased, not in
+0.1.6) the checker also warns on declared-but-unexercised caps —
+a `needs` declaration whose body never touches the cap directly
+or via a callee. That warning and real bodies/callers for the
+`agent_api` example stubs fix mutation-testing survivors
+reported by Zdgsd (issue #3); a harness re-run is still pending.
 
 **Seatbelt pack:** `seatbelt/clippy.toml` (clippy
 disallowed-methods/types/macros for ambient `std` entry points —
@@ -192,23 +198,31 @@ exactly one destructive action (see `examples/agent_api.rs`).
 
 ## Benchmarks vs Blood and plain Rust
 
-Three-way, identical inputs/outputs, interleaved (full methodology
-and honest losses in [BENCHMARKS.md](BENCHMARKS.md)):
+Three-way, identical inputs/outputs, interleaved. Timings are
+**mins** (not medians) from 2026-12-28 on a contended shared VM
+(load avg ~8; medians were far higher — full min/median table,
+methodology, and honest losses in
+[BENCHMARKS.md](BENCHMARKS.md), "Update 2026-12-28 (later)"):
 
-| workload | Blood 0.0.25 | plain Rust | Rust+typedcaps (fast helpers) |
+| workload | Blood 0.0.25 | plain Rust | Rust+typedcaps (fast helpers where noted) |
 |---|---|---|---|
-| search 50MB | 45.9ms | 83.2ms | **18.7ms** (streaming) |
-| tree walk 10k | 30.4ms | 23.8ms | **8.6ms** (parallel) |
-| JSON 100k | 15.9ms | 21.0ms | **10.6ms** |
-| hash 100MB (FNV) | 286.7ms | 284.9ms | 287.5ms (tie) |
-| binary (stripped) | **275KB** | 313KB | 282KB (hello, opt-z) |
+| search 50MB | 45.9ms | 83.2ms | **18.7ms** (fast, streaming) |
+| tree walk 10k | 30.4ms | 23.8ms | **8.6ms** (fast, parallel) |
+| JSON 100k | 15.9ms | 21.0ms | **10.6ms** (fast) |
+| hash 100MB (FNV) | 286.7ms | 284.9ms | 287.5ms (typedcaps, no fast helper; tie) |
+| binary, full bench (stripped) | **275KB** | 313KB | 352KB (opt-z; build settings differ, see BENCHMARKS.md) |
 
 `typedcaps::fast` ships zero-dependency streaming substring search
 (read+search in 1MiB chunks, never materializes the file - 2.5x
 Blood here), AVX2/SWAR memchr, buffer-reuse JSON, parallel walk,
-and a fast hash, gated behind the same capability tokens. Blood
-still wins binary size (smaller runtime than Rust std; typedcaps
-itself adds ~0 - see BENCHMARKS.md) and JSON ergonomics (one-line
+and a fast hash, gated behind the same capability tokens. (The
+fast hash is a different hash from FNV, so it is not in the hash
+row: 91.3ms min for the same 100MB, BENCHMARKS.md.) Blood
+still wins binary size (smaller runtime than Rust std; in the
+first 2026-12-28 run plain Rust and Rust+typedcaps were the same
+359KB, i.e. typedcaps itself added ~0 there — a 282KB typedcaps
+*hello* binary exists but is not comparable to the full bench
+binaries above) and JSON ergonomics (one-line
 derive vs specialized writer).
 
 ## Zero runtime cost
@@ -217,7 +231,7 @@ Tokens are ZSTs (`size_of == 0`, const-asserted). In the release bench
 binary the token-taking and plain hash functions are identical-code
 folded into one function — the token parameter is erased entirely.
 Timing (`cargo run --release --example bench`, interleaved rounds):
-median ratio caps/plain ≈ 0.91–1.03 across runs on a contended VM —
+median ratio caps/plain ≈ 0.91–1.03 across 2026-12-28 runs on a contended VM —
 no measurable difference; the codegen identity is the real proof.
 
 ## Benchmark it yourself

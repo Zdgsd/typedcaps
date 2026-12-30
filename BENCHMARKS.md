@@ -9,7 +9,13 @@ Rust rustc 1.100.1 `-O` std-only; typedcaps same Rust code plus
 capability tokens, and `caps-fast` = typedcaps `fast` helpers
 (AVX2/SWAR memchr, buffer-reuse JSON) gated by the same tokens.
 
-## Three-way workloads
+## Three-way workloads (first run, 2026-12-28 — superseded)
+
+**Superseded:** this first table and its "Honest reading" below
+are kept as the first-run record. The search/walk/JSON/hash
+figures were replaced the same day by "Update 2026-12-28
+(later)" below, and the binary figures (270/359/359KB here) by
+"Binary size: where the gap is" below — quote those, not these.
 
 | workload | Blood | plain Rust | Rust+typedcaps | Rust+typedcaps fast |
 |---|---|---|---|---|
@@ -40,10 +46,11 @@ Honest reading:
 - **Compile**: Rust incremental ~5x faster than Blood on this
   small program.
 
-## typedcaps overhead vs plain Rust (in-process)
+## typedcaps overhead vs plain Rust (in-process, 2026-12-28)
 
 `cargo run --release --example bench_all` — interleaved AB/BA,
-median of 9, identical work, results asserted equal:
+median of 9, identical work, results asserted equal
+(measured 2026-12-28 on the contended VM above):
 
 | workload | plain Rust | with typedcaps | ratio |
 |---|---|---|---|
@@ -56,7 +63,7 @@ Ratios bounce around 1.0 between runs on this VM — that is the
 point: tokens are zero-sized types, erased by codegen
 (`size_of::<Fs>() == 0`, const-asserted).
 
-## Other numbers
+## Other numbers (2026-12-28, contended VM above)
 
 - Property tests: 1M seeds in 3.8ms; shrink demo finds exact
   threshold (original 26100 → shrunk 10, 13 steps).
@@ -64,8 +71,15 @@ point: tokens are zero-sized types, erased by codegen
   (~5,700 states/ms).
 - Checker `typedcaps-check`: 33,527-line CrabbyFiles crate
   (20 files) scanned in ~225ms; typedcaps' own src in ~8ms.
-- Tests: 12 lib + 4 checker + 3 compile-fail proofs
-  (missing token, wrong token, bad refinement literal).
+- Mutation testing has run (external harness, reported by
+  Zdgsd, issue #3): survivors in the `agent_api` example stubs
+  were fixed on `main` (unreleased) with real bodies/callers,
+  and the checker gained a declared-but-unexercised-caps
+  warning; a harness re-run is still pending.
+- Tests (counted on `main`, 2026-12-30): 54 unit tests in
+  `src/` + 23 integration tests in `tests/` (16 checker, 6
+  strict, 1 all-operations) + 8 compile-fail proof projects
+  in `compile_fail/` (`./check_compile_fail.sh`).
 
 ## Reproduce
 
@@ -101,7 +115,7 @@ visible here); single-threaded walk is already ahead of Blood.
 hashes the same 100MB in 91.3/95.3ms — ~3x FNV — for callers who
 need a hash rather than FNV specifically.
 
-## Binary size: where the gap is
+## Binary size: where the gap is (2026-12-28)
 
 Blood full bench binary: 275KB. Plain Rust bench (strip+lto):
 313KB. typedcaps hello (strip+lto+opt-z+panic-abort): 282KB;
@@ -139,7 +153,8 @@ contended, min ms over 7 rounds. Native: `(\w+) \1`
 (JS RegExp 88.2), `ERROR|WARN` 13.2 → 4.9 / **3.9** (JS 4.4),
 `worker` 38.2 → 6.9 / **2.6** (JS 13.1),
 `(?<=status=)\d+` 12.6 → 9.1 / **6.3** (JS 33.5). Still
-losing to JS in WASM: `(\w+)=(\w+) \1` 201 vs 133.6 and the
+losing to JS in WASM: `(\w+)=(\w+) \1` 201.2 scalar /
+202.0 simd128 vs JS 133.6 and the
 `.*repeat=\1` shape 34.8 (simd128) vs 20.7. Full tables and
 caveats: COMPETITOR_MATRIX.md round 16.
 
@@ -168,36 +183,80 @@ pair-mask alternation scan for 3+ alternatives (16-byte SIMD
 + SWAR), first-byte-dispatched verify, and a precomputed
 prefix-tail descriptor for `[Lit][Run]` / `[Lit][Look]`
 plans. Node/V8 simd128, same log, identical counts asserted,
-min ms over 15 interleaved rounds, contended VM:
+min ms over 15 interleaved rounds, best of two sessions,
+contended VM:
 `ERROR|WARN|FATAL` 5.19 → **2.84** (JS 4.35, was LOSS),
 `INFO(?! user=alice)` 4.48 → **2.79** (JS 3.50, was LOSS),
 `worker-\d+` 5.78 → **3.89** (JS 7.01), `status=\d+` 6.18 →
 **4.28** (JS 6.97); lookbehind/backreference wins held.
-Scalar WASM still loses several patterns to JS; steady-state
-phone re-race of the new build still owed. Full tables and
-caveats: COMPETITOR_MATRIX.md round 17.
+Scalar WASM still loses several patterns to JS. The
+steady-state phone re-race of this build was still owed when
+this section was written; it was later run and is reported as
+the round-17 baseline in round 18 below (alternation 4.2 vs
+JS 3.35, worker 4.5 vs 4.3, status 5.3 vs 4.2, lookahead 3.6
+vs 3.0, lookbehind 10.1 vs 19.55, backreference 53.7 vs
+76.1) — those steady-state baselines, not the single-run
+phone numbers at the top of this section, are what round 18
+compares against. Full tables and caveats:
+COMPETITOR_MATRIX.md round 17.
 
 ## Update 2026-12-29 (round 18): sampled anchor, phone re-race
 
 Sampled single-byte literal anchor, 3-pair alternation
 unroll, HashMap-free compile. Razr Chrome, 72 races
-(4 refresh x cold+2 warm), median of medians, identical
-counts: alternation 3.2 vs JS 2.9 LOSS (was 4.2 vs 3.35),
-worker 4.45 vs 4.5 TIE, status 5.6 vs 4.3 LOSS (not
-fixed), lookahead 3.0 vs 3.0 TIE (was 3.6 vs 3.0),
-lookbehind 10.9 vs 20.25 WIN, backreference 53.6 vs
-75.65 WIN. Node before/after and rejected approaches:
+(4 refresh x cold+2 warm, six patterns), median of race
+medians, identical counts: alternation 3.2 vs JS 2.9 LOSS
+(was 4.2 vs 3.35), worker 4.45 vs 4.5 TIE, status 5.6 vs
+4.3 LOSS (not fixed), lookahead 3.0 vs 3.0 TIE (was 3.6 vs
+3.0), lookbehind 10.9 vs 20.25 WIN, backreference 53.6 vs
+75.65 WIN. Methodology, explicitly: the cold races are
+included in that pool, not excluded — but cold and warm
+medians were identical per pattern, so including them did
+not move these headline (steady-state) figures; no cold-JS
+number is headlined. The "was" figures are the round-17
+steady-state phone baseline (see round 17 note above).
+Node before/after and rejected approaches:
 COMPETITOR_MATRIX.md round 18.
 
 ## Update 2026-12-29 (round 19): lazy DFA
 
 `count`/`find_from` no longer build the lazy DFA on
 prefix-tail or required-literal+plan paths that never use
-it. Node simd128 interleaved A/B, identical counts:
+it. Node simd128 interleaved A/B in one process, identical
+counts, min ms over 21 rounds, contended VM:
 `status=\d+` 4.50 -> 4.44, `(?<=status=)\d+` 9.55 ->
 8.84, `worker-\d+` 3.48 -> 3.42, `INFO(?! user=alice)`
-2.10 -> 2.08 (min ms, contended VM). Factored
+2.10 -> 2.08. **Same-session A/B only:** these baselines
+are this session's and are not comparable to the round-17
+session numbers above (status 4.28, lookbehind 8.14 there
+vs 4.50 / 9.55 baselines here) — different session and VM
+load, so the round-19 improvement is the within-session
+delta, not a new absolute; quoting absolutes across rounds
+needs a single-session re-measure. Factored
 alternation pair mask measured ~4x slower and was
 reverted. Phone re-race owed (not run); round-18 phone
 losses (alternation, status) stand. Details:
 COMPETITOR_MATRIX.md round 19.
+
+## Update 2026-12-30 (round 20): Razr re-race
+
+Round 20 (skip DFA byte-class build on prefix-tail/
+alternation/exact paths, lazy Pike `seen`) rebuilt as
+simd128 + scalar WASM from main `55c39bc`, raced in
+Razr Chrome (motorola razr plus 2023, Chrome 159) on
+the same 10MiB site corpus, six patterns, identical
+counts asserted (36483 / 109450 / 109450 / 36484 /
+109450 / 109450). 4 cycles x cold+2 warm per kind;
+headline = median of the 8 warm race medians per
+pattern (each race median of 7 after 2 warmups,
+backreference 5 after 1); cold numbers not headlined.
+simd128: alternation 3.30 vs JS 2.90 LOSS, worker
+4.40 vs 4.30 LOSS (within 2.3%, was TIE), status
+5.50 vs 4.30 LOSS, lookahead 2.90 vs 3.05 WIN (was
+TIE), lookbehind 10.50 vs 19.60 WIN, backreference
+53.10 vs 75.50 WIN — 3W/0T/3L (round 18: 2W/2T/2L).
+Alternation and status losses stand; round-20
+compile-path savings did not move phone medians.
+Scalar WASM secondary: alternation 9.20, worker 5.80,
+status 8.80, lookahead 4.90, lookbehind 13.50,
+backreference 50.40 (JS as above, same session).
