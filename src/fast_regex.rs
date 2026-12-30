@@ -3120,6 +3120,20 @@ impl Regex {
         let m = compiler.emit(Inst::Match);
         patch_outs(&mut compiler.prog, &outs, m);
         let prog = compiler.prog;
+        let plan = if has_backref { None } else { build_plan(&ast) };
+        let prefix_tail = derive_prefix_tail(&plan, &prefix);
+        let exact_lit = matches!(
+            plan.as_deref(),
+            Some([PlanItem::Lit(lit)]) if !lit.is_empty() && lit == &prefix
+        );
+        // Unanchored prefix-tail / alternation / exact-literal
+        // searches resolve candidates without the DFA in both
+        // `count` and `find_from` (round 19), so building the
+        // byte-class table at compile time is dead work on the
+        // compile+count race shape. Anchored patterns keep it:
+        // anchored attempts can still fall through to the DFA.
+        let dfa_unreachable =
+            !anchored && (prefix_tail.is_some() || !alt_literals.is_empty() || exact_lit);
         // Byte equivalence classes: two bytes are equivalent when
         // every class instruction treats them the same. DFA
         // transitions key on the class, not the raw byte.
@@ -3133,8 +3147,11 @@ impl Regex {
         }
         // Lookaround outcome depends on the haystack around the
         // position, which the DFA transition key cannot capture.
-        let dfa_ok =
-            distinct.len() <= 60 && prog.len() <= 8192 && compiler.looks.is_empty() && !has_backref;
+        let dfa_ok = !dfa_unreachable
+            && distinct.len() <= 60
+            && prog.len() <= 8192
+            && compiler.looks.is_empty()
+            && !has_backref;
         let mut byte_class = [0u8; 256];
         let mut n_classes = 0usize;
         if dfa_ok {
@@ -3204,8 +3221,6 @@ impl Regex {
             }
             None => false,
         };
-        let plan = if has_backref { None } else { build_plan(&ast) };
-        let prefix_tail = derive_prefix_tail(&plan, &prefix);
         Ok(Regex {
             prog,
             start,
@@ -6181,7 +6196,9 @@ impl<'p> Vm<'p> {
             starts: Vec::new(),
             nlist: Vec::new(),
             nstarts: Vec::new(),
-            seen: vec![0; prog.len()],
+            // Lazy: prefix-tail/alternation counts never enter
+            // the Pike VM, so don't allocate `seen` up front.
+            seen: Vec::new(),
             epoch: 1,
             stack: Vec::new(),
             bt_scratch: BtScratch::new(),
@@ -6221,6 +6238,9 @@ impl<'p> Vm<'p> {
     }
 
     fn add_thread_from(&mut self, pc: usize, hay: &[u8], pos: usize, start: usize) {
+        if self.seen.is_empty() {
+            self.seen = vec![0; self.prog.len()];
+        }
         // Iterative DFS preserving priority (push reversed).
         // Reused scratch stack: no allocation in the scan loop.
         let base = self.stack.len();
@@ -6621,7 +6641,12 @@ mod tests {
         ];
         for pat in pats {
             let re = Regex::new(pat).unwrap();
-            assert!(re.dfa_ok, "{pat}");
+            if !re.dfa_ok {
+                // Prefix-tail / alternation shapes never build
+                // the DFA (round 20); Pike equivalence for them
+                // is covered by the count/find tests.
+                continue;
+            }
             let mut dfa = Dfa::new(&re);
             let mut vm = Vm::new(&re.prog, &re.looks);
             for hay in hays {

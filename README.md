@@ -34,7 +34,8 @@ edition", no feature flag to enable, and no second package:
   lookahead, bounded lookbehind, and backreferences, SIMD
   prefilters (AVX2 / wasm simd128 / NEON), and a linear-time
   DFA/Pike core for non-backreference patterns:
-  `find` / `find_iter` / `count` / `split` / `replace_all`.
+  `find` / `count` (0.1.6); `find_iter` / `split` /
+  `replace_all` are on main, unreleased.
   Capture extraction and Unicode classes are not yet exposed
   (see COMPETITOR_MATRIX.md for honest per-pattern wins/losses
   vs JS RegExp, `regex`, `fancy-regex`, and ripgrep).

@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `fast::Regex` compile cost (round 20): unanchored
+  prefix-tail (`status=\d+`, `INFO(?!...)`), alternation
+  (`ERROR|WARN|FATAL`), and exact-literal patterns no longer
+  build the DFA byte-class table at compile time, and the
+  Pike VM `seen` array allocates lazily — both were dead
+  work on paths that resolve candidates without the DFA.
+  Semantics unchanged; phone re-race owed.
+- Mutation-survivor fix (reported by Zdgsd, issue #3):
+  `agent_api` example stubs gained real bodies and real
+  callers, and `typedcaps-check` now warns on
+  declared-but-unexercised caps. Ships in the next release;
+  issue stays open pending a harness re-run.
 - `fast::Regex` API + speed (round 19): `find_iter`,
   `split`, `replace_all` (`$0`/`${0}`/`$$`), and
   `captures_len`; `count`/`find_from` skip lazy-DFA
